@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <string_view>
 
 #include "Share.h"
 
@@ -19,8 +20,24 @@ namespace Rezz
 		constexpr uint32_t kBoonSwiftness = 719;
 		constexpr uint32_t kBoonFury = 725;
 		constexpr uint32_t kBoonMight = 740;
+		constexpr size_t   kMaxAliases = 4096;
 
 		uint32_t GroupBit(ReviveGroup aGroup) { return 1u << static_cast<uint32_t>(aGroup); }
+
+		bool IsValidInstanceId(uint16_t aInstId) { return aInstId != 0 && aInstId != 0xFFFF; }
+
+		ReviveGroup FindSummonReviveGroupByName(const char* aName)
+		{
+			if (aName == nullptr || aName[0] == '\0') { return ReviveGroup::Count; }
+			std::string_view name(aName);
+			if (name.find("Battle Standard") != std::string_view::npos) { return ReviveGroup::BattleStandard; }
+			if (name.find("Spirit of Nature") != std::string_view::npos ||
+				name.find("Nature's Renewal") != std::string_view::npos)
+			{
+				return ReviveGroup::SpiritOfNature;
+			}
+			return ReviveGroup::Count;
+		}
 
 		bool LessNoCase(const std::string& aLeft, const std::string& aRight)
 		{
@@ -149,14 +166,47 @@ namespace Rezz
 		m_Notices.push_back(Notice{ aKind, aAccount, std::move(aText) });
 	}
 
+	void Session::SetAgent(uint64_t aId, const std::string& aAccount, uint16_t aInstId)
+	{
+		if (aId == 0) { return; }
+		AgentRef& ref = m_Agents[aId];
+		uint16_t oldInst = ref.InstanceId;
+		uint16_t newInst = IsValidInstanceId(aInstId) ? aInstId : oldInst;
+		if (IsValidInstanceId(oldInst) && oldInst != newInst)
+		{
+			auto instIt = m_InstanceToAgent.find(oldInst);
+			if (instIt != m_InstanceToAgent.end() && instIt->second == aId) { m_InstanceToAgent.erase(instIt); }
+		}
+		ref.Account = aAccount;
+		ref.InstanceId = newInst;
+		if (IsValidInstanceId(newInst)) { m_InstanceToAgent[newInst] = aId; }
+	}
+
+	void Session::EraseAgent(uint64_t aId)
+	{
+		auto it = m_Agents.find(aId);
+		if (it == m_Agents.end()) { return; }
+		uint16_t oldInst = it->second.InstanceId;
+		m_Agents.erase(it);
+		if (!IsValidInstanceId(oldInst)) { return; }
+		auto instIt = m_InstanceToAgent.find(oldInst);
+		if (instIt != m_InstanceToAgent.end() && instIt->second == aId)
+		{
+			m_InstanceToAgent.erase(instIt);
+			for (const auto& [otherId, otherRef] : m_Agents)
+			{
+				if (otherRef.InstanceId == oldInst) { m_InstanceToAgent[oldInst] = otherId; break; }
+			}
+		}
+	}
+
 	std::string Session::AccountByInstance(uint16_t aInstanceId) const
 	{
-		if (aInstanceId == 0 || aInstanceId == 0xFFFF) { return {}; }
-		for (const auto& [id, agent] : m_Agents)
-		{
-			if (agent.InstanceId == aInstanceId) { return agent.Account; }
-		}
-		return {};
+		if (!IsValidInstanceId(aInstanceId)) { return {}; }
+		auto instIt = m_InstanceToAgent.find(aInstanceId);
+		if (instIt == m_InstanceToAgent.end()) { return {}; }
+		auto agentIt = m_Agents.find(instIt->second);
+		return agentIt == m_Agents.end() ? std::string{} : agentIt->second.Account;
 	}
 
 	std::string Session::ResolveAccount(uint64_t aId, uint16_t aInstanceId)
@@ -165,9 +215,16 @@ namespace Rezz
 		auto it = m_Agents.find(aId);
 		if (it != m_Agents.end())
 		{
-			if (aInstanceId != 0 && aInstanceId != 0xFFFF)
+			if (IsValidInstanceId(aInstanceId) && it->second.InstanceId != aInstanceId)
 			{
+				uint16_t oldInst = it->second.InstanceId;
+				if (IsValidInstanceId(oldInst))
+				{
+					auto instIt = m_InstanceToAgent.find(oldInst);
+					if (instIt != m_InstanceToAgent.end() && instIt->second == aId) { m_InstanceToAgent.erase(instIt); }
+				}
 				it->second.InstanceId = aInstanceId;
+				m_InstanceToAgent[aInstanceId] = aId;
 			}
 			return it->second.Account;
 		}
@@ -179,13 +236,15 @@ namespace Rezz
 			if (aliased != m_Agents.end()) { return aliased->second.Account; }
 		}
 
-		if (aInstanceId == 0 || aInstanceId == 0xFFFF) { return {}; }
-		for (const auto& [id, agent] : m_Agents)
+		if (!IsValidInstanceId(aInstanceId)) { return {}; }
+		auto instIt = m_InstanceToAgent.find(aInstanceId);
+		if (instIt != m_InstanceToAgent.end())
 		{
-			if (agent.InstanceId == aInstanceId)
+			auto agentIt = m_Agents.find(instIt->second);
+			if (agentIt != m_Agents.end())
 			{
-				m_Aliases[aId] = id;
-				return agent.Account;
+				if (m_Aliases.size() < kMaxAliases) { m_Aliases[aId] = instIt->second; }
+				return agentIt->second.Account;
 			}
 		}
 		return {};
@@ -218,12 +277,7 @@ namespace Rezz
 				}
 				if (!match.empty())
 				{
-					if (aId != 0)
-					{
-						AgentRef& ref = m_Agents[aId];
-						ref.Account = match;
-						if (aInstId != 0 && aInstId != 0xFFFF) { ref.InstanceId = aInstId; }
-					}
+					SetAgent(aId, match, aInstId);
 					return match;
 				}
 			}
@@ -250,9 +304,7 @@ namespace Rezz
 	void Session::UpdateSelfAgent(const ArcDps::Agent* aAgent, uint16_t aInstId)
 	{
 		if (aAgent == nullptr || aAgent->IsSelf == 0 || aAgent->Id == 0 || m_SelfAccount.empty()) { return; }
-		AgentRef& ref = m_Agents[aAgent->Id];
-		ref.Account = m_SelfAccount;
-		if (aInstId != 0 && aInstId != 0xFFFF) { ref.InstanceId = aInstId; }
+		SetAgent(aAgent->Id, m_SelfAccount, aInstId);
 	}
 
 	uint64_t Session::NormalizeEventTime(uint64_t aEventTime, uint64_t aNowMs)
@@ -283,8 +335,7 @@ namespace Rezz
 		if (aAccount.empty() || aGroup == ReviveGroup::Count) { return; }
 		if (m_Tracker.IsRecentlyUsed(aTimeMs, aAccount, aGroup)) { return; }
 
-		TurnView turn = m_Tracker.GetTurn(aTimeMs);
-		bool inTurn = turn.UpIndex >= 0 && turn.Rows[turn.UpIndex].Account == aAccount;
+		bool inTurn = m_Tracker.IsCastInTurn(aTimeMs, aAccount, aGroup);
 		if (!m_Tracker.MarkUsed(aTimeMs, aAccount, aGroup)) { return; }
 		GetMember(aAccount).SeenGroups |= GroupBit(aGroup);
 		m_Stats.OnCast(aTimeMs, aAccount, true, CastEnd::Full, inTurn);
@@ -296,15 +347,15 @@ namespace Rezz
 		std::string target = aAccount.empty() ? m_SelfAccount : aAccount;
 		if (target.empty()) { return; }
 		ReviveGroup group = ReviveGroup::Count;
-		if (const PlayerStatus* status = m_Tracker.FindPlayer(target))
+		if (const RosterMember* member = FindMember(target))
 		{
-			if (!status->Skills.empty()) { group = status->Skills.front().Group; }
+			group = DefaultGroupForProfession(member->Profession);
 		}
 		if (group == ReviveGroup::Count)
 		{
-			if (const RosterMember* member = FindMember(target))
+			if (const PlayerStatus* status = m_Tracker.FindPlayer(target))
 			{
-				group = DefaultGroupForProfession(member->Profession);
+				if (!status->Skills.empty()) { group = status->Skills.back().Group; }
 			}
 		}
 		RecordBackupSkillUse(aNowMs, target, group);
@@ -314,17 +365,23 @@ namespace Rezz
 	{
 		std::string target = aAccount.empty() ? m_SelfAccount : aAccount;
 		if (target.empty()) { return; }
+		std::vector<ReviveGroup> groups;
 		if (const PlayerStatus* status = m_Tracker.FindPlayer(target))
 		{
-			for (const SkillStatus& skill : status->Skills)
-			{
-				m_Tracker.MarkSkillReady(aNowMs, target, skill.Group, true);
-			}
+			groups.reserve(status->Skills.size() + 1);
+			for (const SkillStatus& skill : status->Skills) { groups.push_back(skill.Group); }
 		}
 		if (const RosterMember* member = FindMember(target))
 		{
 			ReviveGroup def = DefaultGroupForProfession(member->Profession);
-			if (def != ReviveGroup::Count) { m_Tracker.MarkSkillReady(aNowMs, target, def, true); }
+			if (def != ReviveGroup::Count && std::find(groups.begin(), groups.end(), def) == groups.end())
+			{
+				groups.push_back(def);
+			}
+		}
+		for (ReviveGroup group : groups)
+		{
+			m_Tracker.MarkSkillReady(aNowMs, target, group, true);
 		}
 	}
 
@@ -394,8 +451,7 @@ namespace Rezz
 			}
 
 			bool used = CountsAsUsed(*skill, ev.Result, ev.BuffDmg, ev.Value, ev.IsActivation);
-			TurnView turn = m_Tracker.GetTurn(evTime);
-			bool inTurn = turn.UpIndex >= 0 && turn.Rows[turn.UpIndex].Account == account;
+			bool inTurn = used && m_Tracker.IsCastInTurn(evTime, account, skill->Group);
 			const PlayerStatus* caster = m_Tracker.FindPlayer(account);
 			CastEnd ending = CastEnd::Full;
 			if (!used)
@@ -491,7 +547,10 @@ namespace Rezz
 						if (st == nullptr) { continue; }
 						for (const SkillStatus& sk : st->Skills)
 						{
-							if (sk.Group == ReviveGroup::IllusionOfLife && sk.State == SkillState::Casting)
+							bool activeCast = sk.State == SkillState::Casting ||
+								(st->Life != LifeState::Alive && sk.CastStartMs != 0 && evTime >= sk.CastStartMs &&
+									evTime - sk.CastStartMs <= 2500 && sk.LastUsedMs < sk.CastStartMs);
+							if (sk.Group == ReviveGroup::IllusionOfLife && activeCast)
 							{
 								if (!uniqueCastingMesmer.empty()) { ambiguous = true; break; }
 								uniqueCastingMesmer = acc;
@@ -523,8 +582,15 @@ namespace Rezz
 				if (dstAccount.empty()) { dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, true); }
 				if (skill->IsPlayerCast)
 				{
-					std::string caster = !srcAccount.empty() ? srcAccount : dstAccount;
+					std::string caster = srcAccount;
 					if (caster.empty() && ev.SrcMasterInstId != 0) { caster = AccountByInstance(ev.SrcMasterInstId); }
+					if (caster.empty() && !dstAccount.empty())
+					{
+						if (const RosterMember* dstMember = FindMember(dstAccount))
+						{
+							if (DefaultGroupForProfession(dstMember->Profession) == skill->Group) { caster = dstAccount; }
+						}
+					}
 					RecordBackupSkillUse(evTime, caster, skill->Group);
 				}
 				else
@@ -559,11 +625,11 @@ namespace Rezz
 				ReviveGroup byName = CachedReviveGroupByName(ev.SkillId, aData.SkillName);
 				if (byName == ReviveGroup::Count && aData.Src && (aData.Src->Profession == 0 || aData.Src->Profession > 9) && aData.Src->Name)
 				{
-					byName = FindReviveGroupByName(aData.Src->Name);
+					byName = FindSummonReviveGroupByName(aData.Src->Name);
 				}
 				if (byName == ReviveGroup::Count && aData.Dst && (aData.Dst->Profession == 0 || aData.Dst->Profession > 9) && aData.Dst->Name)
 				{
-					byName = FindReviveGroupByName(aData.Dst->Name);
+					byName = FindSummonReviveGroupByName(aData.Dst->Name);
 				}
 				if (byName != ReviveGroup::Count)
 				{
@@ -690,7 +756,7 @@ namespace Rezz
 
 		if (!added)
 		{
-			m_Agents.erase(aUpdate.Id);
+			EraseAgent(aUpdate.Id);
 			member.OnMap = false;
 			int standing = SelfStanding(aNowMs);
 			m_Tracker.SetAway(aNowMs, account, true);
@@ -701,10 +767,7 @@ namespace Rezz
 			return;
 		}
 
-		uint16_t prevInst = m_Agents.count(aUpdate.Id) ? m_Agents[aUpdate.Id].InstanceId : 0;
-		uint16_t newInst = (aUpdate.InstanceId != 0 && aUpdate.InstanceId != 0xFFFF)
-			? static_cast<uint16_t>(aUpdate.InstanceId) : prevInst;
-		m_Agents[aUpdate.Id] = AgentRef{ account, newInst };
+		SetAgent(aUpdate.Id, account, static_cast<uint16_t>(aUpdate.InstanceId));
 		if (!member.OnMap) { m_Tracker.MarkSeenSince(aNowMs, account); }
 		member.LastEventMs = aNowMs;
 		uint32_t previousProfession = member.Profession;
@@ -892,14 +955,23 @@ namespace Rezz
 			vacancy.Index--;
 		}
 
+		bool wasLastUser = (aAccount == m_Tracker.LastOrderedUser());
 		m_Tracker.RemoveFromOrder(aAccount);
+		std::string newAnchor = m_Tracker.LastOrderedUser();
+		for (Vacancy& vacancy : m_Vacancies)
+		{
+			if (vacancy.WasLastUser && vacancy.LastUserAnchor == aAccount)
+			{
+				vacancy.LastUserAnchor = newAnchor;
+			}
+		}
 		std::erase(m_Precast, aAccount);
 		std::erase_if(m_Vacancies, [&](const Vacancy& aVacancy) { return aVacancy.Account == aAccount; });
 		if (open)
 		{
 			auto member = m_Roster.find(aAccount);
 			uint32_t profession = member == m_Roster.end() ? 0 : member->second.Profession;
-			m_Vacancies.push_back(Vacancy{ aAccount, aOpenFor, profession, aNowMs, place, ahead, precast });
+			m_Vacancies.push_back(Vacancy{ aAccount, aOpenFor, profession, aNowMs, place, ahead, precast, wasLastUser, newAnchor });
 		}
 	}
 
@@ -908,6 +980,10 @@ namespace Rezz
 		Vacancy filled = m_Vacancies[aIndex];
 		m_Vacancies.erase(m_Vacancies.begin() + static_cast<std::ptrdiff_t>(aIndex));
 		m_Tracker.InsertIntoOrder(filled.Index, aAccount);
+		if (filled.WasLastUser && m_Tracker.LastOrderedUser() == filled.LastUserAnchor)
+		{
+			m_Tracker.SetLastOrderedUser(aAccount);
+		}
 		if (filled.Precast && std::find(m_Precast.begin(), m_Precast.end(), aAccount) == m_Precast.end())
 		{
 			m_Precast.push_back(aAccount);
@@ -1117,9 +1193,11 @@ namespace Rezz
 		if (self->Skills.empty()) { return true; }
 		for (const SkillStatus& skill : self->Skills)
 		{
-			if (skill.State == SkillState::Ready || (skill.State == SkillState::Cooldown && skill.ReadyAtMs <= aNowMs)) { return true; }
+			bool stuck = skill.State == SkillState::Casting && aNowMs > skill.CastStartMs + Tracker::kStuckCastMs;
+			if (skill.State == SkillState::Casting && !stuck) { return false; }
+			if (skill.State != SkillState::Ready && skill.ReadyAtMs > aNowMs) { return false; }
 		}
-		return false;
+		return true;
 	}
 
 	void Session::OnSelfLeftSquad()

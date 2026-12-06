@@ -155,6 +155,8 @@ namespace Rezz
 		};
 
 		uint64_t NormalizeEventTime(uint64_t aEventTime, uint64_t aNowMs);
+		void SetAgent(uint64_t aId, const std::string& aAccount, uint16_t aInstId);
+		void EraseAgent(uint64_t aId);
 		void UpdateSelfAgent(const ArcDps::Agent* aAgent, uint16_t aInstId);
 		void RecordBackupSkillUse(uint64_t aTimeMs, const std::string& aAccount, ReviveGroup aGroup);
 		std::string ResolveAccount(uint64_t aId, uint16_t aInstanceId);
@@ -187,6 +189,7 @@ namespace Rezz
 		Tracker                                          m_Tracker;
 		std::unordered_map<std::string, RosterMember>    m_Roster;
 		std::unordered_map<uint64_t, AgentRef>           m_Agents;
+		std::unordered_map<uint16_t, uint64_t>           m_InstanceToAgent;
 		std::unordered_map<uint64_t, uint64_t>           m_Aliases;
 		std::unordered_map<uint64_t, MinionBoonState>    m_MinionBoons;
 		std::unordered_map<uint32_t, ReviveGroup>        m_SkillNameCache;
@@ -228,6 +231,8 @@ namespace Rezz
 			size_t      Index = 0;
 			uint32_t    Tie = 0;
 			bool        Precast = false;
+			bool        WasLastUser = false;
+			std::string LastUserAnchor;
 		};
 		struct Arrival
 		{

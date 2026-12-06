@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <iterator>
 #include <map>
@@ -80,6 +81,7 @@ namespace Capture
 		std::atomic<uint32_t> s_MapId{ 0 };
 		std::atomic<uint64_t> s_ArcEvents{ 0 };
 		std::atomic<uint64_t> s_UeEvents{ 0 };
+		std::atomic<bool>     s_MonitorActive{ false };
 
 		// Render thread only.
 		uint32_t s_LastPositionMs = 0;
@@ -141,14 +143,17 @@ namespace Capture
 				if (aliased != s_Agents.end()) { return &aliased->second; }
 			}
 
-			if (aInstanceId == 0) { return nullptr; }
+			if (aInstanceId == 0 || aInstanceId == 0xFFFF) { return nullptr; }
 			for (auto& [id, agent] : s_Agents)
 			{
 				if (agent.InstanceId == aInstanceId)
 				{
-					s_IdAliases[aId] = id;
-					s_PendingInfo.push_back("agent id alias new_id=" + std::to_string(aId) + " known_id=" + std::to_string(id) +
-						" instance=" + std::to_string(aInstanceId) + " account=" + agent.Account);
+					if (s_IdAliases.size() < 4096) { s_IdAliases[aId] = id; }
+					if (s_Recorder.IsActive())
+					{
+						s_PendingInfo.push_back("agent id alias new_id=" + std::to_string(aId) + " known_id=" + std::to_string(id) +
+							" instance=" + std::to_string(aInstanceId) + " account=" + agent.Account);
+					}
 					return &agent;
 				}
 			}
@@ -202,6 +207,7 @@ namespace Capture
 
 		void WriteInfoRow(const char* aKind, const std::string& aDetail)
 		{
+			if (!s_Recorder.IsActive()) { return; }
 			CsvRow row;
 			row[COL_KIND] = aKind;
 			row[COL_ARRIVE_MS] = std::to_string(timeGetTime());
@@ -256,6 +262,11 @@ namespace Capture
 		s_Recorder.Stop();
 	}
 
+	void SetMonitorActive(bool aActive)
+	{
+		s_MonitorActive.store(aActive, std::memory_order_relaxed);
+	}
+
 	Snapshot GetSnapshot()
 	{
 		Snapshot snap;
@@ -292,10 +303,14 @@ namespace Capture
 
 	void OnCombat(Channel aChannel, const ArcDps::EvCombatData* aData)
 	{
-		uint32_t arrive = timeGetTime();
 		if (aData == nullptr || aData->Ev == nullptr) { return; }
-		s_ArcEvents++;
+		s_ArcEvents.fetch_add(1, std::memory_order_relaxed);
 
+		bool recording = s_Recorder.IsActive();
+		bool monitoring = s_MonitorActive.load(std::memory_order_relaxed);
+		if (!recording && !monitoring) { return; }
+
+		uint32_t arrive = timeGetTime();
 		const ArcDps::CombatEvent& ev = *aData->Ev;
 		const ArcDps::Agent* src = aData->Src;
 		const ArcDps::Agent* dst = aData->Dst;
@@ -303,7 +318,7 @@ namespace Capture
 		uint64_t dstId = dst ? dst->Id : ev.DstAgent;
 		uint8_t sc = ev.IsStatechange;
 
-		int64_t delay = static_cast<int64_t>(arrive) - static_cast<int64_t>(static_cast<uint32_t>(ev.Time));
+		int64_t delay = static_cast<int32_t>(arrive - static_cast<uint32_t>(ev.Time));
 		bool delayValid = ev.Time != 0 && delay >= 0 && delay < kMaxSaneDelayMs;
 		bool isSelf = src != nullptr && src->IsSelf != 0;
 
@@ -364,7 +379,9 @@ namespace Capture
 				if (isAnimation && (revive || reviveByName)) { buffSnapshot = BuffSnapshot(srcAgent, ev.Time); }
 			}
 
-			if (isAnimation || isLifeState)
+			bool wantSelfFeed = monitoring && isAnimation && isSelf;
+			bool wantReviveFeed = monitoring && ((isAnimation && (revive || reviveByName)) || isLifeState);
+			if (wantSelfFeed || wantReviveFeed)
 			{
 				FeedRow feed;
 				feed.ArriveMs = arrive;
@@ -395,11 +412,12 @@ namespace Capture
 					feed.Skill.clear();
 				}
 
-				if (isAnimation && isSelf) { PushFeed(s_SelfFeed, feed); }
-				if ((isAnimation && (revive || reviveByName)) || isLifeState) { PushFeed(s_ReviveFeed, feed); }
+				if (wantSelfFeed) { PushFeed(s_SelfFeed, feed); }
+				if (wantReviveFeed) { PushFeed(s_ReviveFeed, feed); }
 			}
 		}
 
+		if (!recording) { return; }
 		bool relevant = (isAnimation && (revive || reviveByName)) || isLifeState || isFightFlow ||
 			(sc == ArcDps::CBTS_COMBAT && revive) || reviveBuff || (isBuffEvent && reviveByName) || writeTrackedBuff;
 		bool record = LogAllEvents || (relevant && aChannel == CH_SQUAD && IsWvwMap(s_MapType));
@@ -457,20 +475,23 @@ namespace Capture
 	{
 		if (aUpdate == nullptr) { return; }
 
-		CsvRow row;
-		row[COL_KIND] = "AGENT";
-		row[COL_ARRIVE_MS] = std::to_string(timeGetTime());
-		row[COL_SRC_ID] = std::to_string(aUpdate->Id);
-		row[COL_SRC_NAME] = aUpdate->Character;
-		row[COL_SRC_PROF] = std::to_string(aUpdate->Profession);
-		row[COL_SRC_ELITE] = std::to_string(aUpdate->Elite);
-		row[COL_SRC_SELF] = std::to_string(aUpdate->Self);
-		row[COL_SRC_ACCOUNT] = aUpdate->Account;
-		row[COL_DST_NAME] = aUpdate->Account;
-		row[COL_DST_INST] = std::to_string(aUpdate->InstanceId);
-		row[COL_DETAIL] = std::string(aEventName) + " subgroup=" + std::to_string(aUpdate->Subgroup) +
-			" team=" + std::to_string(aUpdate->Team) + " prof=" + ArcDps::ProfessionName(aUpdate->Profession);
-		s_Recorder.Write(row);
+		if (s_Recorder.IsActive())
+		{
+			CsvRow row;
+			row[COL_KIND] = "AGENT";
+			row[COL_ARRIVE_MS] = std::to_string(timeGetTime());
+			row[COL_SRC_ID] = std::to_string(aUpdate->Id);
+			row[COL_SRC_NAME] = aUpdate->Character;
+			row[COL_SRC_PROF] = std::to_string(aUpdate->Profession);
+			row[COL_SRC_ELITE] = std::to_string(aUpdate->Elite);
+			row[COL_SRC_SELF] = std::to_string(aUpdate->Self);
+			row[COL_SRC_ACCOUNT] = aUpdate->Account;
+			row[COL_DST_NAME] = aUpdate->Account;
+			row[COL_DST_INST] = std::to_string(aUpdate->InstanceId);
+			row[COL_DETAIL] = std::string(aEventName) + " subgroup=" + std::to_string(aUpdate->Subgroup) +
+				" team=" + std::to_string(aUpdate->Team) + " prof=" + ArcDps::ProfessionName(aUpdate->Profession);
+			s_Recorder.Write(row);
+		}
 
 		std::scoped_lock lock(s_Mutex);
 		s_IdAliases.clear();
@@ -479,7 +500,8 @@ namespace Capture
 			AgentState& agent = s_Agents[aUpdate->Id];
 			agent.Character = aUpdate->Character;
 			agent.Account = aUpdate->Account;
-			agent.InstanceId = static_cast<uint16_t>(aUpdate->InstanceId);
+			uint16_t inst = static_cast<uint16_t>(aUpdate->InstanceId);
+			if (inst != 0 && inst != 0xFFFF) { agent.InstanceId = inst; }
 			agent.IsSelf = aUpdate->Self != 0;
 			if (agent.IsSelf)
 			{
@@ -497,23 +519,27 @@ namespace Capture
 	{
 		if (aUsers == nullptr) { return; }
 		s_UeEvents++;
-		uint32_t arrive = timeGetTime();
+		bool recording = s_Recorder.IsActive();
+		uint32_t arrive = recording ? timeGetTime() : 0;
 
 		for (uint64_t i = 0; i < aCount; i++)
 		{
 			const UserInfo& user = aUsers[i];
 			std::string account = Str(user.AccountName);
 
-			CsvRow row;
-			row[COL_KIND] = "UE_SQUAD";
-			row[COL_ARRIVE_MS] = std::to_string(arrive);
-			row[COL_SRC_NAME] = account;
-			row[COL_DETAIL] = std::string("role=") + RoleName(static_cast<uint8_t>(user.Role)) +
-				" subgroup=" + std::to_string(user.Subgroup) +
-				" ready=" + std::to_string(user.ReadyStatus) +
-				" type=" + std::to_string(static_cast<int>(user.GroupType)) +
-				" join=" + std::to_string(user.JoinTime);
-			s_Recorder.Write(row);
+			if (recording)
+			{
+				CsvRow row;
+				row[COL_KIND] = "UE_SQUAD";
+				row[COL_ARRIVE_MS] = std::to_string(arrive);
+				row[COL_SRC_NAME] = account;
+				row[COL_DETAIL] = std::string("role=") + RoleName(static_cast<uint8_t>(user.Role)) +
+					" subgroup=" + std::to_string(user.Subgroup) +
+					" ready=" + std::to_string(user.ReadyStatus) +
+					" type=" + std::to_string(static_cast<int>(user.GroupType)) +
+					" join=" + std::to_string(user.JoinTime);
+				s_Recorder.Write(row);
+			}
 
 			std::scoped_lock lock(s_Mutex);
 			if (user.Role == UserRole::None || user.Role == UserRole::Invalid)
@@ -534,7 +560,17 @@ namespace Capture
 		uint32_t arrive = timeGetTime();
 
 		std::string account = Str(aMessage->AccountName);
-		std::string text = aMessage->Text ? std::string(aMessage->Text, aMessage->TextLength) : "";
+		std::string text;
+		if (aMessage->Text != nullptr)
+		{
+			constexpr size_t kMaxChatCapture = 2048;
+			size_t length = ::strnlen(aMessage->Text, kMaxChatCapture);
+			if (aMessage->TextLength > 0 && static_cast<size_t>(aMessage->TextLength) < length)
+			{
+				length = static_cast<size_t>(aMessage->TextLength);
+			}
+			text.assign(aMessage->Text, length);
+		}
 		bool isCommand = !text.empty() && text[0] == '!';
 
 		uint8_t role = static_cast<uint8_t>(UserRole::Invalid);
@@ -555,6 +591,8 @@ namespace Capture
 				while (s_Commands.size() > kCommandLimit) { s_Commands.pop_front(); }
 			}
 		}
+
+		if (!s_Recorder.IsActive()) { return; }
 
 		CsvRow row;
 		row[COL_KIND] = "UE_CHAT";
@@ -630,6 +668,8 @@ namespace Capture
 			PushFeed(s_SelfFeed, feed);
 		}
 
+		if (!s_Recorder.IsActive()) { return; }
+
 		CsvRow row;
 		row[COL_KIND] = "MARK";
 		row[COL_ARRIVE_MS] = std::to_string(arrive);
@@ -645,6 +685,7 @@ namespace Capture
 
 	void Tick(const TickInfo& aTick)
 	{
+		if (!s_Recorder.IsActive()) { return; }
 		bool wvw = IsWvwMap(s_MapType);
 
 		std::vector<std::string> info;

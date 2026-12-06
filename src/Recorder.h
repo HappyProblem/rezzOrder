@@ -58,12 +58,14 @@ class Recorder
 {
 public:
 	static constexpr uint64_t kPartBytes = 200ull * 1024 * 1024;
+	static constexpr size_t   kMaxPendingRows = 65536;
 
 	~Recorder();
 
 	bool Start(const std::filesystem::path& aFile);
 	void Stop();
 	void Write(const CsvRow& aRow);
+	bool IsActive() const { return m_Active.load(std::memory_order_acquire); }
 
 	std::string Path() const;
 	uint64_t RowCount() const { return m_Rows.load(); }
@@ -83,7 +85,9 @@ private:
 	std::mutex               m_Mutex;
 	std::condition_variable  m_Wake;
 	std::vector<std::string> m_Pending;
+	bool                     m_Running = false;
 	bool                     m_Stopping = false;
+	std::atomic<bool>        m_Active{false};
 	std::atomic<uint64_t>    m_Rows{0};
 	std::atomic<uint64_t>    m_Bytes{0};
 };

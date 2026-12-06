@@ -33,6 +33,8 @@ namespace Notify
 
 		// PlaySound reads the buffer while it plays, so the bytes have to outlive the call.
 		std::vector<unsigned char> s_Playing;
+		Sound                      s_CachedSound  = Sound::None;
+		int                        s_CachedVolume = -1;
 		bool s_Silent = false; // set by the test renderer and the unit tests
 
 		void Append(std::vector<unsigned char>& aOut, const void* aData, size_t aSize)
@@ -52,6 +54,7 @@ namespace Notify
 		{
 			std::vector<unsigned char> wav;
 			uint32_t dataBytes = static_cast<uint32_t>(aSamples.size() * sizeof(short));
+			wav.reserve(44 + dataBytes);
 			AppendChunk(wav, "RIFF", 36 + dataBytes);
 			Append(wav, "WAVE", 4);
 			AppendChunk(wav, "fmt ", 16);
@@ -84,6 +87,7 @@ namespace Notify
 			auto tone = [&](float aFrom, float aTo, float aLength, float aLevel, float aAttack = 0.006f)
 			{
 				int count = static_cast<int>(aLength * kSampleRate);
+				samples.reserve(samples.size() + static_cast<size_t>(std::max(count, 0)));
 				float phase = 0.0f;
 				for (int i = 0; i < count; i++)
 				{
@@ -102,6 +106,7 @@ namespace Notify
 			auto chord = [&](std::initializer_list<std::pair<float, float>> aPartials, float aLength, float aDecay)
 			{
 				int count = static_cast<int>(aLength * kSampleRate);
+				samples.reserve(samples.size() + static_cast<size_t>(std::max(count, 0)));
 				for (int i = 0; i < count; i++)
 				{
 					float t = static_cast<float>(i) / kSampleRate;
@@ -201,6 +206,8 @@ namespace Notify
 	{
 		PlaySoundW(nullptr, nullptr, 0);
 		s_Playing.clear();
+		s_CachedSound = Sound::None;
+		s_CachedVolume = -1;
 	}
 
 	void SetSilent(bool aSilent)
@@ -225,11 +232,21 @@ namespace Notify
 			return;
 		}
 
-		std::vector<short> samples = Samples(aSound, gain);
-		if (samples.empty()) { return; }
-		// Stop whatever was playing before the old buffer goes away underneath it.
-		PlaySoundW(nullptr, nullptr, 0);
-		s_Playing = Wrap(samples);
+		int volume = std::clamp(Settings::Current.SoundVolume, 0, 100);
+		if (s_CachedSound != aSound || s_CachedVolume != volume || s_Playing.empty())
+		{
+			std::vector<short> samples = Samples(aSound, gain);
+			if (samples.empty()) { return; }
+			// Stop whatever was playing before the old buffer goes away underneath it.
+			PlaySoundW(nullptr, nullptr, 0);
+			s_Playing = Wrap(samples);
+			s_CachedSound = aSound;
+			s_CachedVolume = volume;
+		}
+		else
+		{
+			PlaySoundW(nullptr, nullptr, 0);
+		}
 		PlaySoundA(reinterpret_cast<const char*>(s_Playing.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
 	}
 

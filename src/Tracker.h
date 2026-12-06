@@ -20,12 +20,15 @@ namespace Rezz
 		uint64_t    CastStartMs = 0;
 		uint64_t    LastUsedMs = 0;
 		uint64_t    ReadyAtMs = 0;
+		uint64_t    LastCancelMs = 0;
 		uint32_t    Uses = 0;
 		uint32_t    Cancels = 0;
 		uint32_t    Revived = 0;
 		uint32_t    LastRevived = 0;
 		uint32_t    EarlyRecasts = 0;
 		bool        Confirmed = false;
+		bool        CastStartedUp = false;
+		bool        LastCancelWasUp = false;
 	};
 
 	struct PlayerStatus
@@ -71,14 +74,20 @@ namespace Rezz
 	{
 	public:
 		static constexpr uint64_t kStaleDownedMs = 120 * 1000;
+		static constexpr uint64_t kStuckCastMs = 10 * 1000;
 		static constexpr uint64_t kRecastSlackMs = 5 * 1000;
 		static constexpr uint64_t kConfirmAfterMs = 120 * 1000;
 		static constexpr uint64_t kAlreadyCountedMs = 20 * 1000;
+		static constexpr uint64_t kAlreadyCountedBackMs = 5 * 1000;
+		static constexpr uint64_t kSameTickDownMs = 2 * 1000;
+		static constexpr uint64_t kFalseCancelWindowMs = 3 * 1000;
+		static constexpr uint64_t kUndoTurnWindowMs = 45 * 1000;
 
 		void SetOrder(std::vector<std::string> aAccounts);
 		bool RemoveFromOrder(const std::string& aAccount);
 		void InsertIntoOrder(size_t aIndex, const std::string& aAccount);
-		void ResetRotation() { m_LastOrderedUser.clear(); }
+		void ResetRotation();
+		void SetLastOrderedUser(const std::string& aAccount);
 		const std::vector<std::string>& Order() const { return m_Order; }
 
 		void OnCastStart(uint64_t aTimeMs, const std::string& aAccount, uint32_t aSkillId);
@@ -92,6 +101,7 @@ namespace Rezz
 		bool MarkUsed(uint64_t aTimeMs, const std::string& aAccount, ReviveGroup aGroup);
 		void MarkSkillReady(uint64_t aTimeMs, const std::string& aAccount, ReviveGroup aGroup, bool aForce = false);
 		bool IsRecentlyUsed(uint64_t aTimeMs, const std::string& aAccount, ReviveGroup aGroup) const;
+		bool IsCastInTurn(uint64_t aTimeMs, const std::string& aAccount, ReviveGroup aGroup) const;
 
 		const PlayerStatus* FindPlayer(const std::string& aAccount) const;
 		TurnView GetTurn(uint64_t aNowMs) const;
@@ -118,6 +128,8 @@ namespace Rezz
 
 		PlayerStatus& GetPlayer(const std::string& aAccount);
 		SkillStatus& GetSkill(PlayerStatus& aPlayer, ReviveGroup aGroup);
+		void ClearPendingCastTurns();
+		void CancelActiveCasts(PlayerStatus& aPlayer, uint64_t aTimeMs);
 		void AddRevive(uint64_t aTimeMs, const std::string& aAccount, const ReviveSkill& aSkill);
 		void Attribute(RecentRevive& aRevive, const std::string& aRevived);
 		void Prune(uint64_t aTimeMs);

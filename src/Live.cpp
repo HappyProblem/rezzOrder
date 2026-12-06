@@ -18,6 +18,35 @@ namespace Live
 		std::mutex        s_Mutex;
 		Rezz::Session     s_Session;
 
+		// Unwraps 32-bit timeGetTime() into a monotonic 64-bit clock so cooldowns never freeze after 49.7 days uptime.
+		uint64_t MonotonicNowMs() // caller holds s_Mutex
+		{
+			static bool     s_Init = false;
+			static uint32_t s_LastRaw = 0;
+			static uint64_t s_High = 0;
+			uint32_t raw = timeGetTime();
+			if (!s_Init)
+			{
+				s_Init = true;
+				s_LastRaw = raw;
+				return raw;
+			}
+			if (raw < s_LastRaw)
+			{
+				if (s_LastRaw - raw > 0x80000000u)
+				{
+					s_High += 0x100000000ull;
+					s_LastRaw = raw;
+				}
+				// Small backward jitter across CPU cores: keep timestamp non-decreasing.
+			}
+			else
+			{
+				s_LastRaw = raw;
+			}
+			return s_High + s_LastRaw;
+		}
+
 		bool IsRelevantCombatEvent(const ArcDps::EvCombatData* aData)
 		{
 			if (aData == nullptr || aData->Ev == nullptr) { return false; }
@@ -50,9 +79,8 @@ namespace Live
 	void OnCombatSquad(const ArcDps::EvCombatData* aData)
 	{
 		if (!IsRelevantCombatEvent(aData)) { return; }
-		uint32_t now = timeGetTime();
 		std::scoped_lock lock(s_Mutex);
-		s_Session.OnCombat(*aData, now, false);
+		s_Session.OnCombat(*aData, MonotonicNowMs(), false);
 	}
 
 	void OnCombatLocal(const ArcDps::EvCombatData*)
@@ -63,16 +91,15 @@ namespace Live
 	void OnAgentUpdate(const ArcDps::EvAgentUpdate* aUpdate)
 	{
 		if (aUpdate == nullptr) { return; }
-		uint32_t now = timeGetTime();
 		std::scoped_lock lock(s_Mutex);
-		s_Session.OnAgentUpdate(*aUpdate, now);
+		s_Session.OnAgentUpdate(*aUpdate, MonotonicNowMs());
 	}
 
 	void OnSquadUpdate(const UserInfo* aUsers, uint64_t aCount)
 	{
 		if (aUsers == nullptr) { return; }
-		uint32_t now = timeGetTime();
 		std::scoped_lock lock(s_Mutex);
+		uint64_t now = MonotonicNowMs();
 		for (uint64_t i = 0; i < aCount; i++)
 		{
 			const UserInfo& user = aUsers[i];
@@ -91,9 +118,8 @@ namespace Live
 			length = static_cast<size_t>(aMessage->TextLength);
 		}
 		std::string text(aMessage->Text, length);
-		uint32_t now = timeGetTime();
 		std::scoped_lock lock(s_Mutex);
-		s_Session.OnChatMessage(account, text, now);
+		s_Session.OnChatMessage(account, text, MonotonicNowMs());
 	}
 
 	void SetShareRules(bool aFromLeaders, bool aFromAnyone)
@@ -134,23 +160,20 @@ namespace Live
 
 	void MarkPlayerUsed(const std::string& aAccount)
 	{
-		uint32_t now = timeGetTime();
 		std::scoped_lock lock(s_Mutex);
-		s_Session.MarkPlayerUsed(aAccount, now);
+		s_Session.MarkPlayerUsed(aAccount, MonotonicNowMs());
 	}
 
 	void MarkPlayerReady(const std::string& aAccount)
 	{
-		uint32_t now = timeGetTime();
 		std::scoped_lock lock(s_Mutex);
-		s_Session.MarkPlayerReady(aAccount, now);
+		s_Session.MarkPlayerReady(aAccount, MonotonicNowMs());
 	}
 
 	void Tick()
 	{
-		uint32_t now = timeGetTime();
 		std::scoped_lock lock(s_Mutex);
-		s_Session.Tick(now);
+		s_Session.Tick(MonotonicNowMs());
 	}
 
 	void SetOrder(const std::vector<std::string>& aAccounts)
@@ -179,9 +202,11 @@ namespace Live
 
 	Rezz::SessionView GetView()
 	{
-		uint32_t now = timeGetTime();
 		std::scoped_lock lock(s_Mutex);
-		return s_Session.GetView(now);
+		Rezz::SessionView view = s_Session.GetView(MonotonicNowMs());
+		// Do not expose raw pointers into Tracker::m_Players once s_Mutex is released.
+		for (Rezz::OrderRow& row : view.Turn.Rows) { row.Player = nullptr; }
+		return view;
 	}
 
 	std::vector<Rezz::Notice> TakeNotices()

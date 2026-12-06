@@ -1,5 +1,6 @@
 #include "ReviveSkills.h"
 
+#include <iterator>
 #include <string_view>
 
 #include "Arc.h"
@@ -61,11 +62,31 @@ uint8_t GroupTargets(ReviveGroup aGroup)
 
 const ReviveSkill* FindReviveSkill(uint32_t aSkillId)
 {
-	for (const ReviveSkill& skill : kReviveSkills)
+	static_assert(std::size(kReviveSkills) == 20, "Update FindReviveSkill switch when kReviveSkills changes.");
+	switch (aSkillId)
 	{
-		if (skill.Id == aSkillId) { return &skill; }
+	case 9163:  return &kReviveSkills[0];
+	case 9243:  return &kReviveSkills[1];
+	case 5573:  return &kReviveSkills[2];
+	case 5762:  return &kReviveSkills[3];
+	case 5763:  return &kReviveSkills[4];
+	case 5760:  return &kReviveSkills[5];
+	case 5761:  return &kReviveSkills[6];
+	case 5764:  return &kReviveSkills[7];
+	case 5765:  return &kReviveSkills[8];
+	case 24407: return &kReviveSkills[9];
+	case 24410: return &kReviveSkills[10];
+	case 24409: return &kReviveSkills[11];
+	case 24411: return &kReviveSkills[12];
+	case 10244: return &kReviveSkills[13];
+	case 10611: return &kReviveSkills[14];
+	case 14419: return &kReviveSkills[15];
+	case 12569: return &kReviveSkills[16];
+	case 69381: return &kReviveSkills[17];
+	case 12601: return &kReviveSkills[18];
+	case 69336: return &kReviveSkills[19];
+	default:    return nullptr;
 	}
-	return nullptr;
 }
 
 const ReviveSkill* PrimarySkillForGroup(ReviveGroup aGroup)

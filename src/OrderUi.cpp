@@ -93,6 +93,7 @@ namespace OrderUi
 		RosterIndex IndexRoster(const Rezz::SessionView& aView)
 		{
 			RosterIndex index;
+			index.reserve(aView.Roster.size());
 			for (const Rezz::RosterMember& member : aView.Roster) { index[member.Account] = &member; }
 			return index;
 		}
@@ -2592,11 +2593,11 @@ namespace OrderUi
 		{ Timing::Step step("arcdps style"); ArcStyle::Update(aContext.NowMs); }
 		{ Timing::Step step("fonts"); Fonts::Update(Settings::Current.OverlayScale, aContext.NowMs); }
 		TextInputActive = false;
-		Rezz::SessionView live;
-		{ Timing::Step step("session view"); live = Live::GetView(); }
 		// Demo mode shows a squad that isn't there; the real order must not be touched while it runs.
-		Rezz::SessionView view = Rezz::Demo::Running() ? Rezz::Demo::View(aContext.NowMs) : live;
-		if (!Rezz::Demo::Running() && (view.Order != Settings::Current.Order || view.Precast != Settings::Current.Precast ||
+		const bool demo = Rezz::Demo::Running();
+		Rezz::SessionView view;
+		{ Timing::Step step("session view"); view = demo ? Rezz::Demo::View(aContext.NowMs) : Live::GetView(); }
+		if (!demo && (view.Order != Settings::Current.Order || view.Precast != Settings::Current.Precast ||
 			view.Bench != Settings::Current.Bench))
 		{
 			Settings::Current.Order = view.Order;

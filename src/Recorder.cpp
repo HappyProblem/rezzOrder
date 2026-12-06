@@ -45,9 +45,15 @@ bool Recorder::Start(const std::filesystem::path& aFile)
 	m_Part = 1;
 	m_Rows = 0;
 	m_Bytes = 0;
-	m_Stopping = false;
 	if (!OpenPart()) { return false; }
 
+	{
+		std::scoped_lock lock(m_Mutex);
+		m_Pending.clear();
+		m_Stopping = false;
+		m_Running = true;
+	}
+	m_Active.store(true, std::memory_order_release);
 	m_Thread = std::thread(&Recorder::Run, this);
 	return true;
 }
@@ -81,6 +87,7 @@ bool Recorder::OpenPart()
 
 void Recorder::Stop()
 {
+	m_Active.store(false, std::memory_order_release);
 	if (!m_Thread.joinable()) { return; }
 
 	{
@@ -90,6 +97,11 @@ void Recorder::Stop()
 	m_Wake.notify_one();
 	m_Thread.join();
 
+	{
+		std::scoped_lock lock(m_Mutex);
+		m_Running = false;
+		m_Pending.clear();
+	}
 	if (m_File) { std::fclose(m_File); }
 	m_File = nullptr;
 }
@@ -102,6 +114,8 @@ std::string Recorder::Path() const
 
 void Recorder::Write(const CsvRow& aRow)
 {
+	if (!m_Active.load(std::memory_order_acquire)) { return; }
+
 	std::string line;
 	line.reserve(256);
 	for (int i = 0; i < COL_COUNT; i++)
@@ -113,10 +127,10 @@ void Recorder::Write(const CsvRow& aRow)
 
 	{
 		std::scoped_lock lock(m_Mutex);
-		if (!m_Thread.joinable() || m_Stopping) { return; }
+		if (!m_Running || m_Stopping || m_Pending.size() >= kMaxPendingRows) { return; }
 		m_Pending.push_back(std::move(line));
 	}
-	m_Rows++;
+	m_Rows.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Recorder::Run()

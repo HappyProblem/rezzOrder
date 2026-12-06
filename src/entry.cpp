@@ -30,7 +30,7 @@
 #include <mmsystem.h>
 
 #define ADDON_NAME "Rezz Order"
-#define ADDON_VERSION_STRING "0.4.4"
+#define ADDON_VERSION_STRING "0.4.6"
 
 namespace
 {
@@ -270,6 +270,7 @@ namespace
 			tick.Position[1] = s_Mumble->AvatarPosition.Y;
 			tick.Position[2] = s_Mumble->AvatarPosition.Z;
 		}
+		Capture::SetMonitorActive(Ui::ShowWindow);
 		{ Timing::Step step("field recorder tick"); Capture::Tick(tick); }
 		{ Timing::Step step("dependency check"); CheckDependencies(now); }
 

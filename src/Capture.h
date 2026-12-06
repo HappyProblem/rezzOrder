@@ -103,6 +103,7 @@ namespace Capture
 
 	bool Start(const std::filesystem::path& aLogDirectory, const char* aAddonVersion);
 	void Stop();
+	void SetMonitorActive(bool aActive);
 	Snapshot GetSnapshot();
 	Status GetStatus();
 

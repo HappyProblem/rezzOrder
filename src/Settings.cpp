@@ -61,8 +61,20 @@ namespace Settings
 			std::string key = line.substr(0, eq);
 			std::string value = line.substr(eq + 1);
 
-			if (key == "order") { if (!value.empty()) { values.Order.push_back(value); } }
-			else if (key == "precast") { if (!value.empty()) { values.Precast.push_back(value); } }
+			if (key == "order")
+			{
+				if (!value.empty() && std::find(values.Order.begin(), values.Order.end(), value) == values.Order.end())
+				{
+					values.Order.push_back(value);
+				}
+			}
+			else if (key == "precast")
+			{
+				if (!value.empty() && std::find(values.Precast.begin(), values.Precast.end(), value) == values.Precast.end())
+				{
+					values.Precast.push_back(value);
+				}
+			}
 			else if (key == "stats_summary") { values.StatsSummary = std::clamp(std::atoi(value.c_str()), 0, 2); }
 			else if (key == "bench_subgroup")
 			{
@@ -177,9 +189,10 @@ namespace Settings
 		std::filesystem::create_directories(s_File.parent_path(), ec);
 		std::filesystem::path temp = s_File;
 		temp += ".tmp";
+		bool wroteOk = false;
 		{
 			std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-			if (!out) { return; }
+			if (!out) { s_Dirty = true; return; }
 			const Values& v = Current;
 			for (const std::string& account : v.Order) { out << "order=" << account << "\n"; }
 			for (const std::string& account : v.Precast) { out << "precast=" << account << "\n"; }
@@ -254,7 +267,19 @@ namespace Settings
 			out << "illusion_flash_color=" << WriteColor(v.IllusionFlashColor) << "\n";
 			out << "illusion_number_below=" << v.IllusionNumberBelow << "\n";
 			out << "record_field_logs=" << v.RecordFieldLogs << "\n";
+			out.flush();
+			wroteOk = out.good();
+		}
+		if (!wroteOk)
+		{
+			std::filesystem::remove(temp, ec);
+			s_Dirty = true;
+			return;
 		}
 		std::filesystem::rename(temp, s_File, ec);
+		if (ec)
+		{
+			s_Dirty = true;
+		}
 	}
 }

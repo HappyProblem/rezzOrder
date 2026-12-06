@@ -70,7 +70,7 @@ namespace
 		t.OnCastStart(1000, A, BS);
 		CHECK(t.GetTurn(1500).Rows[0].Status == Rezz::Eligibility::Casting);
 		CHECK(Up(t, 1500) == A);
-		t.OnCastStop(2800, A, BS, CMD, 1800); // cancelled late
+		t.OnCastStop(2700, A, BS, CMD, 1700); // cancelled late (below the 90% / 1800 ms aftercast threshold)
 		CHECK(Up(t, 3000) == A);
 		CHECK(t.FindPlayer(A)->Skills[0].Cancels == 1);
 		CHECK(t.FindPlayer(A)->Skills[0].Uses == 0);
@@ -1905,6 +1905,290 @@ namespace
 		CHECK(empty.TakeNotices().empty());
 	}
 
+	void TestRevivingAheadPlayerAdvancesTurn()
+	{
+		// B is up because A is downed; B revives A and A's CHANGEUP lands 70 ms before B's ANIMATIONSTOP.
+		Rezz::Tracker t;
+		t.SetOrder({ A, B, C });
+		t.OnLifeState(1000, A, Rezz::LifeState::Downed);
+		CHECK(Up(t, 1500) == B);
+		t.OnCastStart(2000, B, BS);
+		t.OnLifeState(3930, A, Rezz::LifeState::Alive);
+		t.OnCastStop(4000, B, BS, FULL, 2000);
+		CHECK(t.LastOrderedUser() == B);
+		CHECK(Up(t, 4100) == C);
+
+		// A's cooldown finishes while B is already channeling on B's turn: B still advances to C.
+		Rezz::Tracker u;
+		u.SetOrder({ A, B, C });
+		Use(u, 1000, A, IOL, 1250); // A ready at 92 250
+		CHECK(Up(u, 91000) == B);
+		u.ResetRotation(); // force scan from A (still on CD at 91 000, so B is up)
+		CHECK(Up(u, 91000) == B);
+		u.OnCastStart(91500, B, BS);
+		u.OnCastStop(93500, B, BS, FULL, 2000); // A is ready again by 93 500
+		CHECK(u.LastOrderedUser() == B);
+		CHECK(Up(u, 94000) == C);
+
+		// Same scenario through Session: FightStats counts B's cast as in-turn (OutOfTurn == 0).
+		Rezz::Session s;
+		s.OnAgentUpdate(Agent(A, 100, 7, 1, true), 0);
+		s.OnAgentUpdate(Agent(B, 200, 8, 2, true), 0);
+		s.OnAgentUpdate(Agent(C, 300, 9, 4, true), 0);
+		s.SetOrder({ A, B, C });
+		Event(s, 1000, ArcDps::CBTS_SQCOMBATSTART, 100, 7, 0);
+		Event(s, 2000, ArcDps::CBTS_CHANGEDOWN, 100, 7, 0);
+		Event(s, 3000, ArcDps::CBTS_ANIMATIONSTART, 200, 8, BS);
+		Event(s, 4930, ArcDps::CBTS_CHANGEUP, 100, 7, 0);
+		Event(s, 5000, ArcDps::CBTS_ANIMATIONSTOP, 200, 8, BS, FULL, 2000);
+		CHECK(s.GetView(5500).Turn.UpIndex == 2); // C is up
+		Event(s, 6000, ArcDps::CBTS_SQCOMBATEND, 100, 7, 0);
+		s.Tick(20000);
+		CHECK(!s.Fights().empty());
+		for (const Rezz::PlayerStat& ps : s.Fights().back().Players)
+		{
+			if (ps.Account == B) { CHECK(ps.Used == 1 && ps.OutOfTurn == 0); }
+		}
+
+		// If the rotation already moved on to C while B was down, a late stop for B must not rewind to B.
+		const std::string D = ":d.4";
+		Rezz::Tracker w;
+		w.SetOrder({ A, B, C, D });
+		Use(w, 1000, A, IOL, 1250);
+		w.OnCastStart(3000, B, BS);
+		w.OnLifeState(3500, B, Rezz::LifeState::Downed);
+		Use(w, 3600, C, IOL, 1250); // rotation moves to C (D is now up)
+		CHECK(w.LastOrderedUser() == C);
+		w.OnCastStop(5000, B, BS, FULL, 2000); // delayed stop from B
+		CHECK(w.LastOrderedUser() == C);
+		CHECK(Up(w, 5500) == D);
+	}
+
+	void TestPassiveSignetNeverClearsActiveCooldown()
+	{
+		constexpr uint32_t UNDEATH = 10611; // 75 s
+		constexpr uint32_t MERCY = 9163;    // 90 s
+		Rezz::Tracker t;
+		t.SetOrder({ A, B });
+		Use(t, 1000, A, UNDEATH, 1500); // stops at 2500, ready at 77 500
+		Use(t, 1000, B, MERCY, 2000);   // stops at 3000, ready at 93 000
+
+		// Past the old 45 s guard (Signets of Suffering / CBTS_BUFFINITIAL re-entering range): must stay on CD.
+		t.MarkSkillReady(50000, A, ReviveGroup::SignetOfUndeath, false);
+		CHECK(t.GetTurn(50000).Rows[0].Status == Rezz::Eligibility::Cooldown);
+		CHECK(t.GetTurn(50000).Rows[0].ReadyInMs == 27500);
+		t.MarkSkillReady(70000, A, ReviveGroup::SignetOfUndeath, false);
+		CHECK(t.GetTurn(70000).Rows[0].Status == Rezz::Eligibility::Cooldown);
+
+		t.MarkSkillReady(60000, B, ReviveGroup::SignetOfMercy, false);
+		CHECK(t.GetTurn(60000).Rows[1].Status == Rezz::Eligibility::Cooldown);
+		CHECK(t.GetTurn(60000).Rows[1].ReadyInMs == 33000);
+
+		// Once expired, passive ready transitions State cleanly to Ready.
+		t.MarkSkillReady(77500, A, ReviveGroup::SignetOfUndeath, false);
+		CHECK(t.GetTurn(77500).Rows[0].Status == Rezz::Eligibility::Ready);
+	}
+
+	void TestDedupAcrossDelayedStartAndManualMarkUsed()
+	{
+		// Delayed ANIMATIONSTART 5 s after MarkUsed (past old 2.5 s guard, inside 20 s dedup window).
+		Rezz::Tracker t;
+		t.SetOrder({ A, B });
+		CHECK(t.MarkUsed(10000, A, ReviveGroup::BattleStandard));
+		t.OnCastStart(15000, A, BS);
+		CHECK(t.GetTurn(15100).Rows[0].Status == Rezz::Eligibility::Cooldown);
+		CHECK(t.FindPlayer(A)->Skills[0].EarlyRecasts == 0);
+		t.OnCastStop(17000, A, BS, FULL, 2000);
+		CHECK(t.FindPlayer(A)->Skills[0].Uses == 1);
+		CHECK(t.FindPlayer(A)->Skills[0].LastUsedMs == 10000);
+
+		// Player presses Ctrl+Shift+U 2.6 s after cast finish, right before delayed squad ANIMATIONSTOP arrives.
+		Rezz::Tracker u;
+		u.SetOrder({ A, B });
+		CHECK(u.MarkUsed(14600, A, ReviveGroup::BattleStandard));
+		u.OnCastStop(12000, A, BS, FULL, 2000); // 2.6 s earlier than manual press (past old 2.0 s window)
+		CHECK(u.FindPlayer(A)->Skills[0].Uses == 1);
+		CHECK(u.FindPlayer(A)->Skills[0].LastUsedMs == 14600);
+	}
+
+	void TestStuckCastClearedOnDownAwayAndForceReady()
+	{
+		// Downed mid-cast with dropped ANIMATIONSTOP: rallying later must NOT trigger a false cooldown on Tick.
+		Rezz::Session s;
+		s.OnAgentUpdate(Agent(A, 100, 7, 2, true), 0);
+		s.SetOrder({ A });
+		Event(s, 1000, ArcDps::CBTS_ANIMATIONSTART, 100, 7, BS);
+		Event(s, 1500, ArcDps::CBTS_CHANGEDOWN, 100, 7, 0);
+		Event(s, 15000, ArcDps::CBTS_CHANGEUP, 100, 7, 0);
+		s.Tick(18000);
+		CHECK(s.GetView(18000).Turn.Rows[0].Status == Rezz::Eligibility::Ready);
+		CHECK(s.GetTracker().FindPlayer(A)->Skills[0].Uses == 0);
+
+		// Leaving the map mid-cast and returning later must NOT trigger a false cooldown on Tick.
+		Rezz::Session away;
+		away.OnAgentUpdate(Agent(A, 100, 7, 2, true), 0);
+		away.SetOrder({ A });
+		Event(away, 1000, ArcDps::CBTS_ANIMATIONSTART, 100, 7, BS);
+		away.OnAgentUpdate(Agent(A, 100, 7, 2, false), 4000);
+		away.OnAgentUpdate(Agent(A, 101, 7, 2, true), 20000);
+		away.Tick(21000);
+		CHECK(away.GetView(21000).Turn.Rows[0].Status == Rezz::Eligibility::Ready);
+		CHECK(away.GetTracker().FindPlayer(A)->Skills[0].Uses == 0);
+
+		// Forced MarkSkillReady clears Casting state, undoes recent false-positive turn, and allows immediate recast.
+		Rezz::Tracker t;
+		t.SetOrder({ A, B });
+		t.OnCastStart(1000, A, BS);
+		t.MarkSkillReady(1500, A, ReviveGroup::BattleStandard, true);
+		CHECK(t.GetTurn(1600).Rows[0].Status == Rezz::Eligibility::Ready);
+
+		Use(t, 2000, A, BS, 2000); // stops at 4000, B is up
+		CHECK(Up(t, 4500) == B);
+		t.MarkSkillReady(10000, A, ReviveGroup::BattleStandard, true); // undo within 45 s
+		CHECK(Up(t, 10100) == A);
+		Use(t, 11000, A, BS, 2000); // real cast right after reset must count
+		CHECK(t.FindPlayer(A)->Skills[0].Uses == 2);
+
+		// Forced MarkSkillReady after 45 s (e.g. Alacrity recharge) marks ready WITHOUT stealing B's turn.
+		t.MarkSkillReady(80000, A, ReviveGroup::BattleStandard, true);
+		CHECK(t.GetTurn(80100).Rows[0].Status == Rezz::Eligibility::Ready);
+		CHECK(Up(t, 80100) == B);
+	}
+
+	void TestMultiSkillAndBackup1ProfessionGuard()
+	{
+		// A stale extra skill entry must never hide an active cooldown.
+		Rezz::Tracker t;
+		t.SetOrder({ A, B });
+		t.MarkSkillReady(1000, A, ReviveGroup::SignetOfMercy, true);
+		Use(t, 2000, A, IOL, 1250);
+		CHECK(t.GetTurn(5000).Rows[0].Status == Rezz::Eligibility::Cooldown);
+		CHECK(Up(t, 5000) == B);
+
+		// Backup 1 (5764 Renewal of Fire) with unknown src hitting a Warrior dst must NOT tag the Warrior.
+		Rezz::Session s;
+		s.OnAgentUpdate(Agent(A, 100, 7, 2, true), 0); // Warrior
+		s.SetOrder({ A });
+		ArcDps::CombatEvent ev{};
+		ev.Time = 5000;
+		ev.IsStatechange = ArcDps::CBTS_BUFFAPPLY;
+		ev.SrcAgent = 9999; // unknown caster
+		ev.DstAgent = 100;
+		ev.DstInstId = 7;
+		ev.SkillId = kRenewalOfFireBuff;
+		ev.Value = 5000;
+		ArcDps::Agent dst{ "Warrior", 100, 2, 0, 0, 0 };
+		ArcDps::EvCombatData data{ &ev, nullptr, &dst, "Renewal of Fire", 0, 1 };
+		s.OnCombat(data, 7650);
+		CHECK(s.GetView(8000).Turn.Rows[0].Status == Rezz::Eligibility::Ready);
+		const Rezz::PlayerStatus* war = s.GetTracker().FindPlayer(A);
+		CHECK(war == nullptr || war->Skills.empty());
+	}
+
+	void TestSameTickDownAndStaleDownOnCastStop()
+	{
+		// Same-tick down with ANIMATIONSTART: keeps Downed and advances turn.
+		Rezz::Tracker t;
+		t.SetOrder({ A, B, C });
+		t.OnCastStart(2000, A, BS);
+		t.OnLifeState(3990, A, Rezz::LifeState::Downed);
+		t.OnCastStop(4000, A, BS, FULL, 2000);
+		CHECK(t.FindPlayer(A)->Life == Rezz::LifeState::Downed);
+		CHECK(t.LastOrderedUser() == A);
+		CHECK(Up(t, 4100) == B);
+
+		// Same-tick down with missed ANIMATIONSTART: keeps Downed and advances turn.
+		Rezz::Tracker u;
+		u.SetOrder({ A, B, C });
+		u.OnLifeState(3990, A, Rezz::LifeState::Downed);
+		u.OnCastStop(4000, A, BS, FULL, 2000);
+		CHECK(u.FindPlayer(A)->Life == Rezz::LifeState::Downed);
+		CHECK(u.LastOrderedUser() == A);
+		CHECK(Up(u, 4100) == B);
+
+		// Stale down (> 2 s old, missed CHANGEUP and ANIMATIONSTART): recovers to Alive/Cooldown and advances.
+		Rezz::Tracker v;
+		v.SetOrder({ A, B, C });
+		v.OnLifeState(1000, A, Rezz::LifeState::Downed);
+		v.OnCastStop(10000, A, BS, FULL, 2000);
+		CHECK(v.FindPlayer(A)->Life == Rezz::LifeState::Alive);
+		CHECK(v.GetTurn(10500).Rows[0].Status == Rezz::Eligibility::Cooldown);
+		CHECK(v.LastOrderedUser() == A);
+	}
+
+	void TestBenchSwapOfLastUserKeepsNextUp()
+	{
+		Rezz::Session s = BenchSquad(); // order: X, D1, D2, ME; X is in subgroup 1
+		// X uses Battle Standard -> D1 is now up.
+		Event(s, 250000, ArcDps::CBTS_ANIMATIONSTART, 10, 10, BS);
+		Event(s, 252000, ArcDps::CBTS_ANIMATIONSTOP, 10, 10, BS, FULL, 2000);
+		CHECK(s.GetView(253000).Turn.UpIndex == 1);
+		// Wait: X was in subgroup 2 or 1? Use X's actual subgroup from the roster.
+		uint16_t xSub = 0;
+		for (const Rezz::RosterMember& m : s.GetView(253000).Roster)
+		{
+			if (m.Account == X) { xSub = m.Subgroup; break; }
+		}
+		s.OnRole(X, Rezz::SquadRole::Member, 5, 254000);     // X goes to bench
+		s.OnRole(BENCH, Rezz::SquadRole::Member, xSub, 255000); // BENCH takes X's slot (index 0)
+		Rezz::SessionView view = s.GetView(256000);
+		CHECK(view.Order.size() == 4 && view.Order[0] == BENCH);
+		CHECK(view.Turn.UpIndex == 1 && view.Turn.Rows[1].Account == D1); // D1 keeps their turn
+	}
+
+	void TestAlacrityCancelCounterListAndTieBreak()
+	{
+		// Cancelling a real early Alacrity cast (>= 75% of 90 s = 67.5 s) leaves the skill Ready.
+		Rezz::Tracker t;
+		t.SetOrder({ A, B });
+		Use(t, 1000, A, IOL, 1250); // LastUsedMs = 2250, ReadyAtMs = 92 250
+		t.OnCastStart(74000, A, IOL); // 71.75 s later (possible with Alacrity)
+		t.OnCastStop(74400, A, IOL, CMD, 400);
+		CHECK(t.GetTurn(74500).Rows[0].Status == Rezz::Eligibility::Ready);
+
+		// False cancel undone by MarkUsed within 3 s; genuine earlier cancel NOT undone mid-cast later.
+		Rezz::Tracker c;
+		c.SetOrder({ A, B });
+		c.OnCastStart(1000, A, IOL);
+		c.OnCastStop(1050, A, IOL, CMD, 50);
+		CHECK(c.FindPlayer(A)->Skills[0].Cancels == 1);
+		CHECK(c.MarkUsed(1900, A, ReviveGroup::IllusionOfLife));
+		CHECK(c.FindPlayer(A)->Skills[0].Cancels == 0);
+
+		Rezz::Tracker c2;
+		c2.SetOrder({ A, B });
+		c2.OnCastStart(1000, A, IOL);
+		c2.OnCastStop(1400, A, IOL, CMD, 400); // genuine cancel
+		CHECK(c2.FindPlayer(A)->Skills[0].Cancels == 1);
+		c2.OnCastStart(10000, A, IOL); // new cast starts
+		CHECK(c2.MarkUsed(10500, A, ReviveGroup::IllusionOfLife)); // backup fires mid-cast
+		CHECK(c2.FindPlayer(A)->Skills[0].Cancels == 1); // earlier cancel preserved
+
+		// SetOrder deduplicates and drops empty strings; InsertIntoOrder ignores empty strings.
+		Rezz::Tracker o;
+		o.SetOrder({ "", A, B, A, "" });
+		o.InsertIntoOrder(0, "");
+		CHECK(o.Order() == std::vector<std::string>({ A, B }));
+		// Unseen player starts Unconfirmed == true.
+		CHECK(o.GetTurn(1000).Rows[0].Unconfirmed);
+
+		// NextReadyIndex breaks exact ties in rotation order (starting after m_LastOrderedUser).
+		Rezz::Tracker tie;
+		tie.SetOrder({ A, B, C });
+		tie.MarkUsed(1000, A, ReviveGroup::IllusionOfLife); // m_LastOrderedUser = A, ready at 91 000
+		tie.MarkUsed(1000, B, ReviveGroup::IllusionOfLife); // m_LastOrderedUser = B, ready at 91 000
+		tie.MarkUsed(1000, C, ReviveGroup::IllusionOfLife); // m_LastOrderedUser = C, ready at 91 000
+		tie.SetLastOrderedUser(A); // next in rotation is B
+		CHECK(tie.GetTurn(5000).NextReadyIndex == 1);
+
+		// FindReviveSkill switch matches every entry in kReviveSkills.
+		for (const ReviveSkill& skill : kReviveSkills)
+		{
+			CHECK(FindReviveSkill(skill.Id) == &skill);
+		}
+		CHECK(FindReviveSkill(0) == nullptr);
+	}
+
 }
 
 int main()
@@ -1978,6 +2262,14 @@ int main()
 		{ "leave says when the turn moves to us", TestLeaveSaysWhenTheTurnMovesToUs },
 		{ "leave behind us says nothing extra", TestLeaveBehindUsSaysNothingExtra },
 		{ "shared order reports our new place", TestSharedOrderReportsOurNewPlace },
+		{ "reviving ahead player advances turn", TestRevivingAheadPlayerAdvancesTurn },
+		{ "passive signet never clears active cooldown", TestPassiveSignetNeverClearsActiveCooldown },
+		{ "dedup across delayed start and manual mark used", TestDedupAcrossDelayedStartAndManualMarkUsed },
+		{ "stuck cast cleared on down away and force ready", TestStuckCastClearedOnDownAwayAndForceReady },
+		{ "multi-skill and backup 1 profession guard", TestMultiSkillAndBackup1ProfessionGuard },
+		{ "same-tick down and stale down on cast stop", TestSameTickDownAndStaleDownOnCastStop },
+		{ "bench swap of last user keeps next up", TestBenchSwapOfLastUserKeepsNextUp },
+		{ "alacrity cancel counter list and tie break", TestAlacrityCancelCounterListAndTieBreak },
 	};
 
 	for (const auto& test : tests)
