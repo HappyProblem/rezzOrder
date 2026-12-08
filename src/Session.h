@@ -24,6 +24,7 @@ namespace Rezz
 		SquadRole   Role = SquadRole::Unknown;
 		bool        OnMap = false;
 		bool        InSquad = true;
+		bool        InCombat = false;
 		bool        IsSelf = false;
 		uint32_t    SeenGroups = 0;
 		uint64_t    LastEventMs = 0;
@@ -160,7 +161,7 @@ namespace Rezz
 		void UpdateSelfAgent(const ArcDps::Agent* aAgent, uint16_t aInstId);
 		void RecordBackupSkillUse(uint64_t aTimeMs, const std::string& aAccount, ReviveGroup aGroup);
 		std::string ResolveAccount(uint64_t aId, uint16_t aInstanceId);
-		std::string ResolveAccountWithFallback(const ArcDps::Agent* aAgent, uint64_t aId, uint16_t aInstId, bool aAllowNameScan);
+		std::string ResolveAccountWithFallback(const ArcDps::Agent* aAgent, uint64_t aId, uint16_t aInstId, bool aAllowNameScan, uint16_t aMasterInstId = 0);
 		std::string AccountByInstance(uint16_t aInstanceId) const;
 		ReviveGroup CachedReviveGroupByName(uint32_t aSkillId, const char* aSkillName);
 		RosterMember& GetMember(const std::string& aAccount);
@@ -249,11 +250,21 @@ namespace Rezz
 			uint64_t    TimeMs;
 			uint64_t    ArrivedMs;
 		};
+		struct PendingSignet
+		{
+			std::string Account;
+			ReviveGroup Group = ReviveGroup::Count;
+			uint64_t    EventMs = 0;
+			uint64_t    ArrivedMs = 0;
+		};
 		static constexpr uint64_t kUpSettleMs = 1500;
+		static constexpr uint64_t kSignetConfirmMs = 500;
 		static constexpr size_t   kKeepFights = 30;
 		FightStats                                    m_Stats;
 		std::vector<FightStat>                        m_Fights;
 		std::vector<PendingUp>                        m_PendingUps;
+		std::vector<PendingSignet>                    m_PendingSignets;
+		bool                                          m_AnimationEventsSeen = false;
 		std::vector<Attribution>                      m_Attributions;
 		int                                           m_FightNumber = 0;
 		std::unordered_map<std::string, uint16_t>     m_Subgroups;

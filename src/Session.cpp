@@ -14,7 +14,7 @@ namespace Rezz
 		constexpr uint64_t kSelfLeaveSlackMs = 3000;
 		constexpr size_t   kMaxSeparateNotices = 3;
 		constexpr uint8_t  CBTB_MANUAL = 3;
-		constexpr uint8_t  CBTS_BUFFACTIVE = 28;
+		constexpr uint8_t  IFF_FOE = 1;
 		constexpr uint64_t kSquadFeedDelayMs = 2650;
 
 		constexpr uint32_t kBoonSwiftness = 719;
@@ -250,16 +250,16 @@ namespace Rezz
 		return {};
 	}
 
-	std::string Session::ResolveAccountWithFallback(const ArcDps::Agent* aAgent, uint64_t aId, uint16_t aInstId, bool aAllowNameScan)
+	std::string Session::ResolveAccountWithFallback(const ArcDps::Agent* aAgent, uint64_t aId, uint16_t aInstId, bool aAllowNameScan, uint16_t aMasterInstId)
 	{
 		if (aAgent != nullptr && aAgent->IsSelf != 0 && !m_SelfAccount.empty())
 		{
 			return m_SelfAccount;
 		}
 		std::string resolved = ResolveAccount(aId, aInstId);
-		if (!resolved.empty() || !aAllowNameScan) { return resolved; }
+		if (!resolved.empty() || !aAllowNameScan || aMasterInstId != 0) { return resolved; }
 
-		// Only scan squad character names for player agents (professions 1-9) on revive-relevant events.
+		// Only scan squad character names for non-minion player agents (professions 1-9) on revive-relevant events.
 		if (aAgent != nullptr && aAgent->Profession >= 1 && aAgent->Profession <= 9 &&
 			aAgent->Name != nullptr && aAgent->Name[0] != '\0')
 		{
@@ -400,18 +400,43 @@ namespace Rezz
 		switch (sc)
 		{
 		case ArcDps::CBTS_SQCOMBATSTART: m_CombatSinceMs = aNowMs; m_OutOfCombatSinceMs = 0; return;
-		case ArcDps::CBTS_SQCOMBATEND:   m_CombatSinceMs = 0; m_OutOfCombatSinceMs = aNowMs; return;
+		case ArcDps::CBTS_SQCOMBATEND:
+		{
+			m_CombatSinceMs = 0;
+			m_OutOfCombatSinceMs = aNowMs;
+			for (auto& [acc, member] : m_Roster) { member.InCombat = false; }
+			m_PendingSignets.clear();
+			return;
+		}
 		case ArcDps::CBTS_ENTERCOMBAT:
 		{
 			if (m_CombatSinceMs == 0) { m_CombatSinceMs = aNowMs; m_OutOfCombatSinceMs = 0; }
-			std::string account = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, false);
-			if (!account.empty()) { GetMember(account).LastEventMs = aNowMs; }
+			std::string account = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, false, ev.SrcMasterInstId);
+			if (!account.empty())
+			{
+				RosterMember& member = GetMember(account);
+				member.LastEventMs = aNowMs;
+				member.InCombat = true;
+			}
+			return;
+		}
+		case ArcDps::CBTS_EXITCOMBAT:
+		{
+			std::string account = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, false, ev.SrcMasterInstId);
+			if (!account.empty())
+			{
+				RosterMember& member = GetMember(account);
+				member.LastEventMs = aNowMs;
+				member.InCombat = false;
+				std::erase_if(m_PendingSignets, [&](const PendingSignet& aPending) { return aPending.Account == account; });
+			}
 			return;
 		}
 		case ArcDps::CBTS_ANIMATIONSTART:
 		{
+			m_AnimationEventsSeen = true;
 			const ReviveSkill* skill = FindReviveSkill(ev.SkillId);
-			std::string account = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, skill != nullptr);
+			std::string account = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, skill != nullptr, ev.SrcMasterInstId);
 			if (account.empty()) { return; }
 			GetMember(account).LastEventMs = aNowMs;
 			m_Tracker.OnActivity(evTime, account);
@@ -424,6 +449,7 @@ namespace Rezz
 		}
 		case ArcDps::CBTS_ANIMATIONSTOP:
 		{
+			m_AnimationEventsSeen = true;
 			const ReviveSkill* skill = FindReviveSkill(ev.SkillId);
 			if (skill == nullptr) { return; }
 			if (!skill->IsPlayerCast)
@@ -437,7 +463,7 @@ namespace Rezz
 				TakeAttributions();
 				return;
 			}
-			std::string account = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true);
+			std::string account = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true, ev.SrcMasterInstId);
 			if (account.empty()) { return; }
 
 			// If a secondary backup trigger already counted this cast a moment ago, skip double-counting.
@@ -479,11 +505,17 @@ namespace Rezz
 		case ArcDps::CBTS_CHANGEUP:
 		case ArcDps::CBTS_CHANGEDEAD:
 		{
-			std::string account = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true);
+			std::string account = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true, ev.SrcMasterInstId);
 			if (account.empty()) { return; }
-			GetMember(account).LastEventMs = aNowMs;
+			RosterMember& member = GetMember(account);
+			member.LastEventMs = aNowMs;
 			LifeState state = sc == ArcDps::CBTS_CHANGEDOWN ? LifeState::Downed
 				: sc == ArcDps::CBTS_CHANGEDEAD ? LifeState::Dead : LifeState::Alive;
+			if (state != LifeState::Alive)
+			{
+				if (state == LifeState::Dead) { member.InCombat = false; }
+				std::erase_if(m_PendingSignets, [&](const PendingSignet& aPending) { return aPending.Account == account; });
+			}
 			m_Tracker.OnLifeState(evTime, account, state);
 			TakeAttributions();
 			if (state == LifeState::Downed) { m_Stats.OnDown(evTime, account, ChanceNow(evTime)); }
@@ -493,13 +525,12 @@ namespace Rezz
 			if (sc == ArcDps::CBTS_CHANGEUP && !m_IllusionApplySeen) { MatchIllusion(evTime, account, false); }
 			return;
 		}
-		case CBTS_BUFFACTIVE:
 		case ArcDps::CBTS_COMBAT:
 		case ArcDps::CBTS_BUFFAPPLY:
 		case ArcDps::CBTS_BUFFINITIAL:
 		{
-			std::string srcAccount = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, false);
-			std::string dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, false);
+			std::string srcAccount = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, false, ev.SrcMasterInstId);
+			std::string dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, false, ev.DstMasterInstId);
 			if (!srcAccount.empty())
 			{
 				GetMember(srcAccount).LastEventMs = aNowMs;
@@ -507,34 +538,47 @@ namespace Rezz
 			}
 			if (!dstAccount.empty()) { GetMember(dstAccount).LastEventMs = aNowMs; }
 
+			auto matchesProfession = [this](const std::string& aAccount, ReviveGroup aGroup) -> bool
+			{
+				const RosterMember* member = FindMember(aAccount);
+				return member != nullptr && DefaultGroupForProfession(member->Profession) == aGroup;
+			};
+
 			// Signet passive presence (9162 / 10610) MUST be handled first so name matching never treats
 			// a passive signet buff as an active cast.
 			if (ev.SkillId == kSignetOfMercyPassive || ev.SkillId == kSignetOfUndeathPassive)
 			{
-				if (dstAccount.empty()) { dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, true); }
+				if (sc == ArcDps::CBTS_COMBAT && ev.IsBuffRemove != 0) { return; }
+				if (dstAccount.empty()) { dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, true, ev.DstMasterInstId); }
 				if (!dstAccount.empty())
 				{
 					ReviveGroup group = ev.SkillId == kSignetOfMercyPassive ? ReviveGroup::SignetOfMercy : ReviveGroup::SignetOfUndeath;
 					GetMember(dstAccount).SeenGroups |= GroupBit(group);
+					std::erase_if(m_PendingSignets, [&](const PendingSignet& aPending) { return aPending.Account == dstAccount && aPending.Group == group; });
 					m_Tracker.MarkSkillReady(evTime, dstAccount, group, false);
 				}
 				return;
 			}
 
+			// Ignore initial pre-existing buffs and buff-removal combat ticks for all cast-detection backups below.
+			if (sc == ArcDps::CBTS_BUFFINITIAL || (sc == ArcDps::CBTS_COMBAT && ev.IsBuffRemove != 0)) { return; }
+
 			// Backup 0: Illusion of Life effect (10346) on revived ally (must run before name matching).
 			if (ev.SkillId == kIllusionOfLifeEffect)
 			{
-				if (sc == ArcDps::CBTS_BUFFINITIAL) { return; }
-				if (srcAccount.empty()) { srcAccount = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true); }
-				if (dstAccount.empty()) { dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, true); }
+				bool isApply = sc == ArcDps::CBTS_BUFFAPPLY || (sc == ArcDps::CBTS_COMBAT && ev.Buff != 0 && ev.Value > 0);
+				if (!isApply || ev.Iff == IFF_FOE) { return; }
+				if (srcAccount.empty()) { srcAccount = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true, ev.SrcMasterInstId); }
+				if (dstAccount.empty()) { dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, true, ev.DstMasterInstId); }
 
+				// A downed player can NEVER cast Illusion of Life on themselves (even if they are a Mesmer/Troubadour).
+				// Unattributed ground-AoE 10346 events often arrive with src == dst.
 				std::string caster = srcAccount;
 				if ((caster.empty() || caster == dstAccount) && ev.SrcMasterInstId != 0)
 				{
 					caster = AccountByInstance(ev.SrcMasterInstId);
 				}
-				const RosterMember* casterMember = caster.empty() ? nullptr : FindMember(caster);
-				if (caster.empty() || (caster == dstAccount && (casterMember == nullptr || casterMember->Profession != 7)))
+				if (caster.empty() || caster == dstAccount || !matchesProfession(caster, ReviveGroup::IllusionOfLife))
 				{
 					// Only infer caster if there is uniquely one squad Mesmer actively casting Illusion of Life.
 					caster.clear();
@@ -542,7 +586,7 @@ namespace Rezz
 					bool ambiguous = false;
 					for (const auto& [acc, member] : m_Roster)
 					{
-						if (member.Profession != 7 || !member.OnMap) { continue; }
+						if (member.Profession != 7 || !member.OnMap || acc == dstAccount) { continue; }
 						const PlayerStatus* st = m_Tracker.FindPlayer(acc);
 						if (st == nullptr) { continue; }
 						for (const SkillStatus& sk : st->Skills)
@@ -567,7 +611,7 @@ namespace Rezz
 					uint64_t length = ev.Value > 0 ? static_cast<uint64_t>(ev.Value) : 15000;
 					m_Illusions[dstAccount] = IllusionState{ evTime + length, caster };
 				}
-				if (!caster.empty())
+				if (!caster.empty() && caster != dstAccount && matchesProfession(caster, ReviveGroup::IllusionOfLife))
 				{
 					RecordBackupSkillUse(evTime, caster, ReviveGroup::IllusionOfLife);
 				}
@@ -577,27 +621,30 @@ namespace Rezz
 			// Backup 1: Direct revive skill / effect ID (69381 Spirit of Nature summon, 5764 Renewal of Fire, 5765 Renewal of Air, etc.)
 			if (const ReviveSkill* skill = FindReviveSkill(ev.SkillId))
 			{
-				if (sc == ArcDps::CBTS_BUFFINITIAL) { return; }
-				if (srcAccount.empty()) { srcAccount = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true); }
-				if (dstAccount.empty()) { dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, true); }
+				if (sc == ArcDps::CBTS_BUFFAPPLY && ev.Iff == IFF_FOE) { return; }
+				if (srcAccount.empty()) { srcAccount = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true, ev.SrcMasterInstId); }
+				if (dstAccount.empty()) { dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, true, ev.DstMasterInstId); }
 				if (skill->IsPlayerCast)
 				{
 					std::string caster = srcAccount;
 					if (caster.empty() && ev.SrcMasterInstId != 0) { caster = AccountByInstance(ev.SrcMasterInstId); }
-					if (caster.empty() && !dstAccount.empty())
+					// Only 69381 (Spirit of Nature self-summon buff) may use dstAccount when src is missing;
+					// never blame dstAccount for targeted/enemy skills (e.g. an enemy Battle Standard hitting our Warrior).
+					if (caster.empty() && ev.SkillId == 69381 && sc == ArcDps::CBTS_BUFFAPPLY && !dstAccount.empty())
 					{
-						if (const RosterMember* dstMember = FindMember(dstAccount))
-						{
-							if (DefaultGroupForProfession(dstMember->Profession) == skill->Group) { caster = dstAccount; }
-						}
+						const PlayerStatus* dstStatus = m_Tracker.FindPlayer(dstAccount);
+						if (dstStatus == nullptr || dstStatus->Life == LifeState::Alive) { caster = dstAccount; }
 					}
-					RecordBackupSkillUse(evTime, caster, skill->Group);
+					if (!caster.empty() && matchesProfession(caster, skill->Group))
+					{
+						RecordBackupSkillUse(evTime, caster, skill->Group);
+					}
 				}
 				else
 				{
 					std::string owner = AccountByInstance(ev.SrcMasterInstId);
 					if (owner.empty()) { owner = srcAccount; }
-					if (!owner.empty())
+					if (!owner.empty() && matchesProfession(owner, skill->Group))
 					{
 						RecordBackupSkillUse(evTime, owner, skill->Group);
 						m_Tracker.OnOwnedEffect(evTime, owner, ev.SkillId);
@@ -608,11 +655,10 @@ namespace Rezz
 			}
 
 			// Backup 2: Spirit of Nature Renewal species ID (6649)
-			if (sc != ArcDps::CBTS_BUFFINITIAL && aData.Src && aData.Src->Profession == kSpiritOfNatureSpecies)
+			if (aData.Src && aData.Src->Profession == kSpiritOfNatureSpecies)
 			{
 				std::string owner = AccountByInstance(ev.SrcMasterInstId);
-				if (owner.empty()) { owner = srcAccount; }
-				if (!owner.empty())
+				if (!owner.empty() && matchesProfession(owner, ReviveGroup::SpiritOfNature))
 				{
 					RecordBackupSkillUse(evTime, owner, ReviveGroup::SpiritOfNature);
 					return;
@@ -620,51 +666,51 @@ namespace Rezz
 			}
 
 			// Backup 3: Cached skill name or summoned NPC/minion name ("Spirit of Nature Renewal", "Battle Standard", etc.)
-			if (sc != ArcDps::CBTS_BUFFINITIAL)
 			{
 				ReviveGroup byName = CachedReviveGroupByName(ev.SkillId, aData.SkillName);
+				bool fromSummon = false;
 				if (byName == ReviveGroup::Count && aData.Src && (aData.Src->Profession == 0 || aData.Src->Profession > 9) && aData.Src->Name)
 				{
 					byName = FindSummonReviveGroupByName(aData.Src->Name);
-				}
-				if (byName == ReviveGroup::Count && aData.Dst && (aData.Dst->Profession == 0 || aData.Dst->Profession > 9) && aData.Dst->Name)
-				{
-					byName = FindSummonReviveGroupByName(aData.Dst->Name);
+					fromSummon = byName != ReviveGroup::Count;
 				}
 				if (byName != ReviveGroup::Count)
 				{
-					if (srcAccount.empty()) { srcAccount = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true); }
-					if (dstAccount.empty()) { dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, true); }
-					std::string caster = srcAccount;
+					if (srcAccount.empty() && !fromSummon) { srcAccount = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true, ev.SrcMasterInstId); }
+					if (dstAccount.empty()) { dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, true, ev.DstMasterInstId); }
+					std::string caster = fromSummon ? AccountByInstance(ev.SrcMasterInstId) : srcAccount;
 					if (caster.empty() && ev.SrcMasterInstId != 0) { caster = AccountByInstance(ev.SrcMasterInstId); }
-					if (caster.empty() && ev.DstMasterInstId != 0) { caster = AccountByInstance(ev.DstMasterInstId); }
-					if (caster.empty() && !dstAccount.empty())
+					// Never fall back to dstAccount or DstMasterInstId (enemy/ally casts hitting a squadmate),
+					// and ignore self-targeted ticks for ally-only revives (blocks passive signet life-force ticks).
+					bool allyOnlyRevive = byName == ReviveGroup::SignetOfMercy ||
+						byName == ReviveGroup::SignetOfUndeath ||
+						byName == ReviveGroup::IllusionOfLife;
+					if (!caster.empty() && matchesProfession(caster, byName) &&
+						(!allyOnlyRevive || (!dstAccount.empty() && caster != dstAccount)))
 					{
-						if (const RosterMember* dstMember = FindMember(dstAccount))
-						{
-							if (DefaultGroupForProfession(dstMember->Profession) == byName) { caster = dstAccount; }
-						}
+						RecordBackupSkillUse(evTime, caster, byName);
 					}
-					RecordBackupSkillUse(evTime, caster, byName);
 					return;
 				}
 			}
 
-			// Backup 4: Battle Standard simultaneous Might + Fury + Swiftness boon pulse
+			// Backup 4: Battle Standard simultaneous Might + Fury + Swiftness boon pulse from a summoned banner entity
+			// (never from a player agent directly, which would false-trigger on Shouts/Warhorn/Paragon/Relic of the Pack).
 			if (ev.SkillId == kBoonFury || ev.SkillId == kBoonSwiftness || ev.SkillId == kBoonMight)
 			{
 				bool isBoonApply = sc == ArcDps::CBTS_BUFFAPPLY ||
-					(sc == ArcDps::CBTS_COMBAT && ev.Buff != 0 && ev.IsBuffRemove == 0 && ev.Value != 0);
-				if (isBoonApply)
+					(sc == ArcDps::CBTS_COMBAT && ev.Buff != 0 && ev.Value != 0);
+				bool isNonPlayerSource = srcAccount.empty() && ev.SrcMasterInstId != 0 &&
+					(aData.Src == nullptr || aData.Src->Profession == 0 || aData.Src->Profession > 9);
+				if (isBoonApply && isNonPlayerSource && ev.Iff != IFF_FOE)
 				{
 					bool bannerFury = ev.SkillId == kBoonFury && ev.Value >= 5500 && ev.Value <= 12500;
 					bool bannerSwift = ev.SkillId == kBoonSwiftness && ev.Value >= 11500 && ev.Value <= 24500;
 					bool bannerMight = ev.SkillId == kBoonMight && ev.Value >= 11500 && ev.Value <= 24500;
 					if (bannerFury || bannerSwift || bannerMight)
 					{
-						std::string owner = !srcAccount.empty() ? srcAccount : AccountByInstance(ev.SrcMasterInstId);
-						const RosterMember* ownerMember = owner.empty() ? nullptr : FindMember(owner);
-						if (ownerMember != nullptr && ownerMember->Profession == 2)
+						std::string owner = AccountByInstance(ev.SrcMasterInstId);
+						if (!owner.empty() && matchesProfession(owner, ReviveGroup::BattleStandard))
 						{
 							MinionBoonState& state = m_MinionBoons[srcId];
 							if (state.FirstMs == 0 || evTime > state.FirstMs + 50) { state = MinionBoonState{ evTime, 0 }; }
@@ -681,46 +727,48 @@ namespace Rezz
 					}
 				}
 			}
-
-			// Backup 6: Resurrection effect (848) applied by a squad reviver to another ally
-			if (sc == ArcDps::CBTS_BUFFAPPLY && ev.SkillId == kResurrectionBuff)
-			{
-				if (srcAccount.empty()) { srcAccount = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true); }
-				if (dstAccount.empty()) { dstAccount = ResolveAccountWithFallback(aData.Dst, dstId, ev.DstInstId, true); }
-				if (!srcAccount.empty() && srcAccount != dstAccount)
-				{
-					if (const RosterMember* srcMember = FindMember(srcAccount))
-					{
-						ReviveGroup group = DefaultGroupForProfession(srcMember->Profession);
-						if (group != ReviveGroup::Count)
-						{
-							RecordBackupSkillUse(evTime, srcAccount, group);
-							return;
-						}
-					}
-				}
-			}
 			return;
 		}
 		case ArcDps::CBTS_BUFFREMOVE_ALL:
 		case ArcDps::CBTS_BUFFREMOVE_SINGLE:
 		{
-			std::string srcAccount = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true);
+			std::string srcAccount = ResolveAccountWithFallback(aData.Src, srcId, ev.SrcInstId, true, ev.SrcMasterInstId);
 			if (ev.SkillId == kIllusionOfLifeEffect)
 			{
 				if (!srcAccount.empty()) { m_Illusions.erase(srcAccount); }
 				return;
 			}
-			// Backup 7: Signet passive removal during combat while caster is alive on map
-			if ((ev.SkillId == kSignetOfMercyPassive || ev.SkillId == kSignetOfUndeathPassive) &&
-				ev.IsBuffRemove != CBTB_MANUAL && m_CombatSinceMs != 0 && !srcAccount.empty())
+			// Backup 7: Signet passive removal (9162 / 10610).
+			// Passive signets are also stripped when mounting Warclaw, using siege, swimming, swapping skills, or going down.
+			// When animation events are active (patched ArcDPS), only confirm an active signet cast; otherwise defer 500 ms
+			// while personally in combat so same-tick downs/exits cancel cleanly.
+			if (sc == ArcDps::CBTS_BUFFREMOVE_ALL &&
+				(ev.SkillId == kSignetOfMercyPassive || ev.SkillId == kSignetOfUndeathPassive) &&
+				ev.IsBuffRemove != CBTB_MANUAL && !srcAccount.empty())
 			{
+				ReviveGroup group = ev.SkillId == kSignetOfMercyPassive ? ReviveGroup::SignetOfMercy : ReviveGroup::SignetOfUndeath;
 				const RosterMember* member = FindMember(srcAccount);
 				const PlayerStatus* status = m_Tracker.FindPlayer(srcAccount);
-				if (member != nullptr && member->OnMap && (status == nullptr || (status->Life == LifeState::Alive && !status->Away)))
+				if (member != nullptr && member->OnMap && DefaultGroupForProfession(member->Profession) == group &&
+					(status == nullptr || (status->Life == LifeState::Alive && !status->Away)))
 				{
-					ReviveGroup group = ev.SkillId == kSignetOfMercyPassive ? ReviveGroup::SignetOfMercy : ReviveGroup::SignetOfUndeath;
-					RecordBackupSkillUse(evTime, srcAccount, group);
+					bool castingThis = false;
+					if (status != nullptr)
+					{
+						for (const SkillStatus& sk : status->Skills)
+						{
+							if (sk.Group == group && sk.State == SkillState::Casting) { castingThis = true; break; }
+						}
+					}
+					if (castingThis)
+					{
+						RecordBackupSkillUse(evTime, srcAccount, group);
+					}
+					else if (!m_AnimationEventsSeen && member->InCombat)
+					{
+						std::erase_if(m_PendingSignets, [&](const PendingSignet& aPending) { return aPending.Account == srcAccount && aPending.Group == group; });
+						m_PendingSignets.push_back(PendingSignet{ srcAccount, group, evTime, aNowMs });
+					}
 				}
 			}
 			return;
@@ -758,6 +806,8 @@ namespace Rezz
 		{
 			EraseAgent(aUpdate.Id);
 			member.OnMap = false;
+			member.InCombat = false;
+			std::erase_if(m_PendingSignets, [&](const PendingSignet& aPending) { return aPending.Account == account; });
 			int standing = SelfStanding(aNowMs);
 			m_Tracker.SetAway(aNowMs, account, true);
 			if (!isSelf && member.InSquad && InOrder(account))
@@ -1260,6 +1310,21 @@ namespace Rezz
 			{
 				MatchIllusion(cast.FinishMs, cast.Account, true);
 			}
+		}
+
+		// Settle deferred unpatched-ArcDPS signet passive removals that survived 500 ms without going down/away/out of combat.
+		for (size_t i = 0; i < m_PendingSignets.size(); )
+		{
+			const PendingSignet& pending = m_PendingSignets[i];
+			if (aNowMs < pending.ArrivedMs + kSignetConfirmMs) { i++; continue; }
+			const RosterMember* member = FindMember(pending.Account);
+			const PlayerStatus* status = m_Tracker.FindPlayer(pending.Account);
+			if (!m_AnimationEventsSeen && member != nullptr && member->OnMap && member->InCombat &&
+				(status == nullptr || (status->Life == LifeState::Alive && !status->Away)))
+			{
+				RecordBackupSkillUse(pending.EventMs, pending.Account, pending.Group);
+			}
+			m_PendingSignets.erase(m_PendingSignets.begin() + static_cast<std::ptrdiff_t>(i));
 		}
 
 		SettleUps(aNowMs);

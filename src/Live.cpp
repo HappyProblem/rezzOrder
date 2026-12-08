@@ -14,7 +14,6 @@ namespace Live
 {
 	namespace
 	{
-		constexpr uint8_t CBTS_BUFFACTIVE = 28;
 		std::mutex        s_Mutex;
 		Rezz::Session     s_Session;
 
@@ -62,7 +61,6 @@ namespace Live
 			}
 
 			return sc == ArcDps::CBTS_COMBAT ||
-				sc == CBTS_BUFFACTIVE ||
 				sc == ArcDps::CBTS_ANIMATIONSTART ||
 				sc == ArcDps::CBTS_ANIMATIONSTOP ||
 				sc == ArcDps::CBTS_CHANGEDOWN ||
@@ -71,6 +69,7 @@ namespace Live
 				sc == ArcDps::CBTS_BUFFAPPLY ||
 				sc == ArcDps::CBTS_BUFFINITIAL ||
 				sc == ArcDps::CBTS_ENTERCOMBAT ||
+				sc == ArcDps::CBTS_EXITCOMBAT ||
 				sc == ArcDps::CBTS_SQCOMBATSTART ||
 				sc == ArcDps::CBTS_SQCOMBATEND;
 		}

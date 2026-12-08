@@ -2189,6 +2189,176 @@ namespace
 		CHECK(FindReviveSkill(0) == nullptr);
 	}
 
+	void TestNoFalsePositivesForTroubadourAndSquad()
+	{
+		// 1. Hand-reviving (F) / Medic's Feedback applies buff 848 (Resurrection): must NOT trigger Illusion of Life or any revive skill.
+		{
+			Rezz::Session s;
+			s.OnAgentUpdate(Agent(A, 100, 7, 7, true, true), 0); // Troubadour / Mesmer (us)
+			s.OnAgentUpdate(Agent(B, 200, 8, 2, true), 0);       // Warrior ally
+			s.SetOrder({ A, B });
+
+			ArcDps::CombatEvent ev{};
+			ev.Time = 5000;
+			ev.IsStatechange = ArcDps::CBTS_BUFFAPPLY;
+			ev.SrcAgent = 100;
+			ev.SrcInstId = 7;
+			ev.DstAgent = 200;
+			ev.DstInstId = 8;
+			ev.SkillId = kResurrectionBuff;
+			ev.Value = 5000;
+			ArcDps::Agent src{ "Troub", 100, 7, 73, 1, 0 };
+			ArcDps::Agent dst{ "War", 200, 2, 0, 0, 0 };
+			ArcDps::EvCombatData data{ &ev, &src, &dst, "Resurrection", 0, 1 };
+			s.OnCombat(data, 7650);
+			CHECK(s.GetView(8000).Turn.Rows[0].Status == Rezz::Eligibility::Ready);
+			const Rezz::PlayerStatus* troub = s.GetTracker().FindPlayer(A);
+			CHECK(troub == nullptr || troub->Skills.empty());
+		}
+
+		// 2. Downed Troubadour receiving another Mesmer's Illusion of Life (10346) with src == dst OR via CBTS_BUFFACTIVE (28):
+		//    must NEVER blame the Troubadour!
+		{
+			Rezz::Session s;
+			s.OnAgentUpdate(Agent(A, 100, 7, 7, true, true), 0); // Troubadour without IoL
+			s.OnAgentUpdate(Agent(B, 200, 8, 7, true), 0);       // Other Mesmer with IoL
+			s.SetOrder({ A, B });
+
+			// Unattributed 10346 with src == dst == Troubadour (no other casting Mesmer seen).
+			Event(s, 4000, ArcDps::CBTS_CHANGEDOWN, 100, 7, 0);
+			BuffEvent(s, 5000, ArcDps::CBTS_BUFFAPPLY, 100, 7, 100, 7, 15000);
+			Event(s, 5100, ArcDps::CBTS_CHANGEUP, 100, 7, 0);
+			CHECK(s.GetView(5500).Turn.Rows[0].Status == Rezz::Eligibility::Ready);
+			CHECK(s.GetTracker().FindPlayer(A)->Skills.empty());
+
+			// CBTS_BUFFACTIVE (28) reports src = buff holder (Troubadour), dst = numeric trackable id (not an agent).
+			ArcDps::CombatEvent activeEv{};
+			activeEv.Time = 6000;
+			activeEv.IsStatechange = 28; // CBTS_BUFFACTIVE
+			activeEv.SrcAgent = 100;
+			activeEv.SrcInstId = 7;
+			activeEv.DstAgent = 987654; // trackable stack id
+			activeEv.SkillId = kIllusionOfLifeEffect;
+			activeEv.Value = 15000;
+			ArcDps::Agent src{ "Troub", 100, 7, 73, 1, 0 };
+			ArcDps::EvCombatData activeData{ &activeEv, &src, nullptr, "Illusion of Life", 0, 1 };
+			s.OnCombat(activeData, 8650);
+			CHECK(s.GetView(9000).Turn.Rows[0].Status == Rezz::Eligibility::Ready);
+			CHECK(s.GetTracker().FindPlayer(A)->Skills.empty());
+
+			// If B IS uniquely casting IoL when unattributed 10346 hits downed A, credit B (not A).
+			Event(s, 10000, ArcDps::CBTS_CHANGEDOWN, 100, 7, 0);
+			Event(s, 11000, ArcDps::CBTS_ANIMATIONSTART, 200, 8, IOL);
+			BuffEvent(s, 12250, ArcDps::CBTS_BUFFAPPLY, 100, 7, 100, 7, 15000);
+			CHECK(s.GetTracker().FindPlayer(A)->Skills.empty());
+			CHECK(s.GetView(12500).Turn.Rows[1].Status == Rezz::Eligibility::Cooldown);
+		}
+
+		// 3. Enemy Battle Standard hitting our squad Warrior must NOT blame our Warrior;
+		//    and direct Warrior boons (Relic of the Pack / Shouts / Paragon) must NOT trigger Battle Standard,
+		//    while a summoned banner minion pulsing Might+Fury+Swiftness still triggers it.
+		{
+			Rezz::Session s;
+			s.OnAgentUpdate(Agent(A, 100, 7, 2, true), 0); // Squad Warrior
+			s.SetOrder({ A });
+
+			ArcDps::CombatEvent foeBs{};
+			foeBs.Time = 5000;
+			foeBs.IsStatechange = ArcDps::CBTS_COMBAT;
+			foeBs.SrcAgent = 99999; // Enemy Warrior
+			foeBs.DstAgent = 100;   // Our Warrior
+			foeBs.DstInstId = 7;
+			foeBs.SkillId = BS;
+			foeBs.Iff = 1; // Foe
+			foeBs.Value = 1500;
+			ArcDps::Agent foe{ "EnemyWar", 99999, 2, 0, 0, 0 };
+			ArcDps::Agent dst{ "OurWar", 100, 2, 0, 0, 0 };
+			ArcDps::EvCombatData foeData{ &foeBs, &foe, &dst, "Battle Standard", 0, 1 };
+			s.OnCombat(foeData, 7650);
+			CHECK(s.GetView(8000).Turn.Rows[0].Status == Rezz::Eligibility::Ready);
+
+			// Player-sourced Might + Fury + Swiftness (e.g. Relic of the Pack / Warhorn / Shouts): must NOT trigger.
+			auto sendBoon = [&](uint64_t aSrcId, uint16_t aSrcInst, uint16_t aMasterInst, uint32_t aProf, uint32_t aSkillId, int32_t aDur)
+			{
+				ArcDps::CombatEvent b{};
+				b.Time = 10000;
+				b.IsStatechange = ArcDps::CBTS_BUFFAPPLY;
+				b.SrcAgent = aSrcId;
+				b.SrcInstId = aSrcInst;
+				b.SrcMasterInstId = aMasterInst;
+				b.DstAgent = 100;
+				b.DstInstId = 7;
+				b.SkillId = aSkillId;
+				b.Value = aDur;
+				ArcDps::Agent bSrc{ "Src", aSrcId, aProf, 0, 0, 0 };
+				ArcDps::EvCombatData bd{ &b, &bSrc, &dst, "", 0, 1 };
+				s.OnCombat(bd, 12650);
+			};
+			sendBoon(100, 7, 0, 2, 740, 15000); // Might from player
+			sendBoon(100, 7, 0, 2, 725, 8000);  // Fury from player
+			sendBoon(100, 7, 0, 2, 719, 15000); // Swiftness from player
+			CHECK(s.GetView(13000).Turn.Rows[0].Status == Rezz::Eligibility::Ready);
+
+			// Summoned banner entity owned by Warrior (master inst 7) pulsing Might + Fury + Swiftness: DOES trigger.
+			sendBoon(55555, 40, 7, 0, 740, 15000);
+			sendBoon(55555, 40, 7, 0, 725, 8000);
+			sendBoon(55555, 40, 7, 0, 719, 15000);
+			CHECK(s.GetView(13500).Turn.Rows[0].Status == Rezz::Eligibility::Cooldown);
+		}
+
+		// 4. Signet passive removal (Backup 7):
+		//    - With animation events active (patched ArcDPS): mounting Warclaw / swapping skills does NOT false-trigger,
+		//      while removal during an active cast DOES confirm it.
+		//    - Without animation events (unpatched ArcDPS): same-tick down cancels the deferred removal,
+		//      while staying alive in personal combat for 500 ms triggers it.
+		{
+			Rezz::Session patched;
+			patched.OnAgentUpdate(Agent(A, 100, 7, 1, true), 0); // Guardian
+			patched.SetOrder({ A });
+			Event(patched, 1000, ArcDps::CBTS_SQCOMBATSTART, 100, 7, 0);
+			Event(patched, 1000, ArcDps::CBTS_ENTERCOMBAT, 100, 7, 0);
+			Event(patched, 2000, ArcDps::CBTS_ANIMATIONSTART, 100, 7, 99999); // marks animation events active
+
+			// Passive 9162 removed while NOT casting (e.g. Warclaw mount / siege): must NOT trigger!
+			ArcDps::CombatEvent rem{};
+			rem.Time = 5000;
+			rem.IsStatechange = ArcDps::CBTS_BUFFREMOVE_ALL;
+			rem.SrcAgent = 100;
+			rem.SrcInstId = 7;
+			rem.SkillId = kSignetOfMercyPassive;
+			rem.IsBuffRemove = 1;
+			ArcDps::EvCombatData remData{ &rem, nullptr, nullptr, "Signet of Mercy", 0, 1 };
+			patched.OnCombat(remData, 7650);
+			patched.Tick(9000);
+			CHECK(patched.GetView(9000).Turn.Rows[0].Status == Rezz::Eligibility::Ready);
+
+			// Passive 9162 removed WHILE actively casting Signet of Mercy (9163): confirms the cast!
+			Event(patched, 10000, ArcDps::CBTS_ANIMATIONSTART, 100, 7, 9163);
+			rem.Time = 12000;
+			patched.OnCombat(remData, 14650);
+			CHECK(patched.GetView(15000).Turn.Rows[0].Status == Rezz::Eligibility::Cooldown);
+
+			// Unpatched ArcDPS (no animation events seen): same-tick down cancels pending signet removal.
+			Rezz::Session unpatched;
+			unpatched.OnAgentUpdate(Agent(A, 100, 7, 1, true), 0);
+			unpatched.SetOrder({ A });
+			Event(unpatched, 1000, ArcDps::CBTS_ENTERCOMBAT, 100, 7, 0);
+			rem.Time = 5000;
+			unpatched.OnCombat(remData, 7650);
+			Event(unpatched, 5050, ArcDps::CBTS_CHANGEDOWN, 100, 7, 0);
+			unpatched.Tick(9000);
+			const Rezz::PlayerStatus* guard = unpatched.GetTracker().FindPlayer(A);
+			CHECK(guard == nullptr || guard->Skills.empty());
+
+			// Unpatched ArcDPS: staying alive in personal combat past 500 ms confirms the signet cast.
+			Event(unpatched, 10000, ArcDps::CBTS_CHANGEUP, 100, 7, 0);
+			rem.Time = 12000;
+			unpatched.OnCombat(remData, 14650);
+			unpatched.Tick(15200);
+			CHECK(unpatched.GetView(15200).Turn.Rows[0].Status == Rezz::Eligibility::Cooldown);
+		}
+	}
+
 }
 
 int main()
@@ -2270,6 +2440,7 @@ int main()
 		{ "same-tick down and stale down on cast stop", TestSameTickDownAndStaleDownOnCastStop },
 		{ "bench swap of last user keeps next up", TestBenchSwapOfLastUserKeepsNextUp },
 		{ "alacrity cancel counter list and tie break", TestAlacrityCancelCounterListAndTieBreak },
+		{ "no false positives for troubadour and squad", TestNoFalsePositivesForTroubadourAndSquad },
 	};
 
 	for (const auto& test : tests)

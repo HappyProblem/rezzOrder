@@ -30,7 +30,7 @@
 #include <mmsystem.h>
 
 #define ADDON_NAME "Rezz Order"
-#define ADDON_VERSION_STRING "0.4.6"
+#define ADDON_VERSION_STRING "0.4.7"
 
 namespace
 {
